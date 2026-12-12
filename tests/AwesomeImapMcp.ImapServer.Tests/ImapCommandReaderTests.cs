@@ -140,6 +140,31 @@ public class ImapCommandReaderTests
         Assert.Equal(200, (await r.ReadAsync(default))!.Args[0].Text.Length);
     }
 
+    [Fact] public async Task NonSyncLiteral_AfterNonFatalError_IsConsumed()
+    {
+        var r = Make("a X a) {5+}\r\nhello\r\nb NOOP\r\n").r;
+        var ex = await Assert.ThrowsAsync<ImapProtocolException>(() => r.ReadAsync(default));
+        Assert.False(ex.Fatal);
+        Assert.Equal("a", ex.Tag);
+        var c = await r.ReadAsync(default);
+        Assert.Equal(("b", "NOOP"), (c!.Tag, c.Name));
+    }
+
+    [Fact] public async Task ChainedNonSyncLiterals_AfterNonFatalError_AreAllConsumed()
+    {
+        var r = Make("a LOGIN x) {5+}\r\nalice {6+}\r\nsecret\r\n").r;
+        var ex = await Assert.ThrowsAsync<ImapProtocolException>(() => r.ReadAsync(default));
+        Assert.False(ex.Fatal);
+        Assert.Equal("a", ex.Tag);
+        Assert.Null(await r.ReadAsync(default));
+    }
+
+    [Fact] public async Task OverLimitNonSyncLiteral_AfterNonFatalError_IsFatal()
+    {
+        var ex = await Assert.ThrowsAsync<ImapProtocolException>(() => Make("a X a) {99999+}\r\n", lit: 1024).r.ReadAsync(default));
+        Assert.True(ex.Fatal);
+    }
+
     [Fact] public async Task EofMidLiteral_ReturnsNull() => Assert.Null(await Make("a LOGIN {10+}\r\nabc").r.ReadAsync(default));
     [Fact] public async Task EofMidLine_ReturnsNull() => Assert.Null(await Make("a LOGIN al").r.ReadAsync(default));
     [Fact] public async Task EmptyLine_IsNonFatal() => Assert.False((await Assert.ThrowsAsync<ImapProtocolException>(() => Make("\r\n").r.ReadAsync(default))).Fatal);

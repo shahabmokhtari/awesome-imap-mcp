@@ -34,7 +34,14 @@ public sealed class ImapCommandReader(Stream input, ImapResponseWriter writer)
         try
         {
             var line = await ReadLineAsync(ct).ConfigureAwait(false);
-            return await new Parser(this, line, ct).ParseCommandAsync().ConfigureAwait(false);
+            var parser = new Parser(this, line, ct);
+            try { return await parser.ParseCommandAsync().ConfigureAwait(false); }
+            catch (ImapProtocolException ex) when (!ex.Fatal)
+            {
+                // Keep framing: a rejected command's trailing LITERAL+ data must not run as commands.
+                await parser.SkipTrailingNonSyncLiteralsAsync().ConfigureAwait(false);
+                throw;
+            }
         }
         catch (EndOfInput) { return null; }
     }
@@ -125,6 +132,32 @@ public sealed class ImapCommandReader(Stream input, ImapResponseWriter writer)
                 args.Add(await ParseValueAsync(0).ConfigureAwait(false));
             }
             return new ImapCommand(tag, name.ToUpperInvariant(), args);
+        }
+
+        // After a syntax error: if the current line ends with a well-formed {n+}, discard those n
+        // bytes and the line after them, repeating. Oversize or too many literals become fatal.
+        public async Task SkipTrailingNonSyncLiteralsAsync()
+        {
+            while (TryGetTrailingNonSyncLength(out var digits))
+            {
+                if (digits.Length > 9 || int.Parse(digits) > owner.MaxLiteralBytes) throw Fatal("Literal too large");
+                if (++_literals > MaxLiteralsPerCommand) throw Fatal("Too many literals in one command");
+                await owner.ReadExactAsync(int.Parse(digits), ct).ConfigureAwait(false);
+                _line = await owner.ReadLineAsync(ct).ConfigureAwait(false);
+                _p = 0;
+            }
+        }
+
+        private bool TryGetTrailingNonSyncLength(out string digits)
+        {
+            digits = "";
+            var end = _line.Length;
+            if (end < 4 || _line[end - 1] != '}' || _line[end - 2] != '+') return false;
+            var i = end - 3;
+            while (i >= 0 && _line[i] is >= (byte)'0' and <= (byte)'9') i--;
+            if (i < 0 || _line[i] != '{' || i == end - 3) return false;
+            digits = Encoding.ASCII.GetString(_line, i + 1, end - 3 - i);
+            return true;
         }
 
         private void ExpectSpace()
