@@ -197,6 +197,45 @@ public class ImapSessionTests : IAsyncLifetime
         Assert.Contains("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"", lines);
     }
 
+    [Fact] public async Task ScopedPassword_BareUsername_WorksWhenUnifiedLoginIsOff()
+    {
+        Config.UnifiedLogin = false;
+        var scoped = Passwords.Create("Phone", accountScope: "Work").Secret;
+        await C.Login("mail", scoped);
+        var lines = await C.Cmd("a2 LIST \"\" \"*\"");
+        Assert.DoesNotContain(lines, l => l.Contains("Personal"));
+        Assert.Contains("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"", lines);
+    }
+
+    [Theory]
+    [InlineData("*x")]
+    [InlineData("a%b")]
+    [InlineData("é1")]
+    public async Task InvalidTag_IsAnsweredWithUntaggedBad_AndSessionContinues(string tag)
+    {
+        await C.SendAsync($"{tag} NOOP");
+        Assert.Equal("* BAD Invalid tag", await C.ReadLineAsync());
+        Assert.Equal("a2 OK NOOP completed", (await C.Cmd("a2 NOOP"))[^1]);
+    }
+
+    [Fact] public async Task InvalidTag_Login_DoesNotAuthenticate()
+    {
+        await C.SendAsync($"*x LOGIN mail {Secret}");
+        Assert.Equal("* BAD Invalid tag", await C.ReadLineAsync());
+        Assert.Equal("a2 BAD Not authenticated", (await C.Cmd("a2 LIST \"\" \"*\""))[^1]);
+    }
+
+    [Fact] public async Task InvalidTag_CountsAsAPreAuthCommand()
+    {
+        for (var i = 0; i < SessionLimits.PreAuthCommands; i++)
+        {
+            await C.SendAsync("*x NOOP");
+            Assert.Equal("* BAD Invalid tag", await C.ReadLineAsync());
+        }
+        await C.SendAsync("a1 NOOP");
+        Assert.StartsWith("* BYE", await C.ReadLineAsync());
+    }
+
     [Fact] public async Task ScopedPassword_ForAMissingAccount_Fails()
     {
         var scoped = Passwords.Create("Phone", accountScope: "Gone").Secret;

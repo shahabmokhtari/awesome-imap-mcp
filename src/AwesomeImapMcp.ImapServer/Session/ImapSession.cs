@@ -78,6 +78,14 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
 
                     if (cmd is null) return;
                     if (!CountPreAuthCommand()) { await ByeAsync("Too many commands before login").ConfigureAwait(false); return; }
+                    if (!IsSafeTag(cmd.Tag))
+                    {
+                        // The reader accepts tags that could pass for untagged output; never echo or run them.
+                        await _writer.UntaggedAsync("BAD Invalid tag", deadline.Token).ConfigureAwait(false);
+                        deadline.Dispose();
+                        deadline = new Deadline(ct, Timeout(), time);
+                        continue;
+                    }
                     if (!await DispatchAsync(cmd, deadline.Token).ConfigureAwait(false)) return;
                 }
                 catch (ImapProtocolException ex)
@@ -245,11 +253,7 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
         if (info is null || !string.Equals(name, config.Username, StringComparison.OrdinalIgnoreCase)) return null;
 
         string? accountId = null;
-        if (suffix is null)
-        {
-            if (!config.UnifiedLogin) return null;
-        }
-        else
+        if (suffix is not null)
         {
             if (suffix.Length == 0 || mailboxes.ResolveAccountId(suffix) is not { } named) return null;
             accountId = named;
@@ -261,6 +265,9 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
             if (accountId is not null && accountId != pinned) return null;
             accountId = pinned;
         }
+
+        // UnifiedLogin governs only the all-accounts view; a single-account login is always allowed.
+        if (accountId is null && !config.UnifiedLogin) return null;
         return (new SessionScope(accountId, info.ReadOnly), info.Id);
     }
 
@@ -268,9 +275,10 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
         t.Kind is ImapTokenKind.Atom or ImapTokenKind.Quoted or ImapTokenKind.Literal ? t.Text : null;
 
     // The reader accepts any atom as a tag; only echo one that cannot disturb the response line.
-    private static string SafeTag(string? tag) =>
-        tag is { Length: > 0 } && tag.All(c => c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '.' or '-' or '_')
-            ? tag : "*";
+    private static string SafeTag(string? tag) => IsSafeTag(tag) ? tag! : "*";
+
+    private static bool IsSafeTag(string? tag) =>
+        tag is { Length: > 0 } && tag.All(c => c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '.' or '-' or '_');
 
     private async Task<bool> Completed(ImapCommand cmd, string name, CancellationToken ct) =>
         await Reply(cmd, "OK", $"{name} completed", ct).ConfigureAwait(false);
