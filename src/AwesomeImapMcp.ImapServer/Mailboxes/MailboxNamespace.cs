@@ -29,6 +29,17 @@ public sealed class MailboxNamespace(AccountRepository accounts, FolderRepositor
         ExposedAccounts().FirstOrDefault(a =>
             string.Equals(a.TopName, loginSuffix, StringComparison.OrdinalIgnoreCase)).Id;
 
+    /// <summary>
+    /// True when the account exists, is enabled and has an IMAP host, so the namespace shows it.
+    /// Matched by id, never by name: names are not unique and can change.
+    /// </summary>
+    public bool IsExposed(string accountId) =>
+        accounts.GetById(accountId) is { Enabled: true } a && !string.IsNullOrWhiteSpace(a.ImapHost);
+
+    /// <summary>The account's current top-level mailbox name, or null when it is not exposed.</summary>
+    public string? TopLevelName(string accountId) =>
+        ExposedAccounts().FirstOrDefault(a => a.Id == accountId).TopName;
+
     public IReadOnlyList<MailboxEntry> List(SessionScope scope, string reference, string pattern)
     {
         if (pattern.Length == 0)

@@ -20,6 +20,7 @@ public class ImapServerHostTests : IAsyncLifetime
 {
     private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"test_{Guid.NewGuid()}.db");
     private readonly string _accountsPath = Path.Combine(Path.GetTempPath(), $"test_accounts_{Guid.NewGuid()}.json");
+    private readonly string _dataDir = Directory.CreateTempSubdirectory("imap_host_").FullName;
     private string Secret = "";
     private bool _started;
 
@@ -44,7 +45,7 @@ public class ImapServerHostTests : IAsyncLifetime
         var store = new AccountsStore(_accountsPath);
         var accounts = new AccountRepository(store);
         var folders = new FolderRepository(db);
-        var passwords = new AppPasswordStore(store, TimeProvider.System);
+        var passwords = new AppPasswordStore(Path.Combine(_dataDir, AppPasswordStore.FileName), TimeProvider.System);
 
         void Add(string id, string name) => accounts.Insert(id, name, "imap.example.test", 993, null, 587, false,
             "alice@example.test", "password", "enc", "generic", null);
@@ -72,6 +73,7 @@ public class ImapServerHostTests : IAsyncLifetime
         Host.Dispose();
         foreach (var p in new[] { _dbPath, _dbPath + "-wal", _dbPath + "-shm", _accountsPath })
             try { File.Delete(p); } catch { /* best effort */ }
+        try { Directory.Delete(_dataDir, true); } catch { /* best effort */ }
     }
 
     private async Task StartAsync()

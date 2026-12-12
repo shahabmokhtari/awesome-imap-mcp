@@ -166,9 +166,23 @@ var encryptor = passphrase != null ? new CredentialEncryptor(passphrase) : Crede
 // --- One-shot IMAP app-password flags: run and exit before any host or sync service starts ---
 // (stdout can be an MCP stdio channel in normal runs; these flags are only ever used interactively.)
 {
-    var imapNamespace = new MailboxNamespace(new AccountRepository(accountsStore), new FolderRepository(database));
-    var cliExit = AppPasswordCli.TryRun(args, new AppPasswordStore(accountsStore, TimeProvider.System),
-        name => imapNamespace.ResolveAccountId(name) is not null, Console.Out);
+    int? cliExit = null;
+    if (args.Any(a => a.StartsWith("--imap-", StringComparison.Ordinal)))
+    {
+        var cliAccounts = new AccountRepository(accountsStore);
+        var imapNamespace = new MailboxNamespace(cliAccounts, new FolderRepository(database));
+        // Disposed before exiting so a queued error (e.g. an unreadable password file) reaches stderr.
+        using var cliLogs = LoggerFactory.Create(b => b
+            .AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace)
+            .SetMinimumLevel(LogLevel.Warning));
+        cliExit = AppPasswordCli.TryRun(args,
+            new AppPasswordStore(AppPasswordStore.PathBesideAccounts(accountsPath), TimeProvider.System,
+                cliLogs.CreateLogger<AppPasswordStore>()),
+            name => imapNamespace.ResolveAccountId(name),
+            id => imapNamespace.TopLevelName(id)
+                  ?? (cliAccounts.GetById(id) is { } acct ? $"{acct.Name} (not exposed: disabled or no IMAP host)" : null),
+            Console.Out);
+    }
     if (cliExit is { } exitCode)
         Environment.Exit(exitCode);
 }
@@ -320,7 +334,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<AwesomeImapMcp.Mcp
 // IMAP server front-end (implicit TLS). Registered always; the host does nothing unless
 // imap_server.enabled is true, and listens only while this instance is the leader.
 builder.Services.TryAddSingleton(TimeProvider.System);
-builder.Services.AddSingleton<AppPasswordStore>();
+builder.Services.AddSingleton(sp => new AppPasswordStore(AppPasswordStore.PathBesideAccounts(accountsPath),
+    sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<AppPasswordStore>>()));
 builder.Services.AddSingleton<LoginThrottle>();
 builder.Services.AddSingleton<MailboxNamespace>();
 builder.Services.AddSingleton(sp => new CertificateProvider(config.ImapServer, sp.GetRequiredService<ILogger<CertificateProvider>>()));

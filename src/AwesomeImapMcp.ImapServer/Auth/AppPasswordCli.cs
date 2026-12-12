@@ -3,54 +3,121 @@ namespace AwesomeImapMcp.ImapServer.Auth;
 /// <summary>
 /// One-shot command-line flags for managing IMAP app passwords. Handled before any host starts.
 /// Output never contains a stored hash or salt; the secret is printed once, by the add command.
+/// Values may follow a flag as the next argument or after <c>=</c> (<c>--imap-account=Work</c>).
 /// </summary>
 public static class AppPasswordCli
 {
+    private const string Prefix = "--imap-";
     private const string AddFlag = "--imap-add-password";
     private const string ListFlag = "--imap-list-passwords";
     private const string RevokeFlag = "--imap-revoke-password";
     private const string AccountFlag = "--imap-account";
     private const string ReadOnlyFlag = "--imap-read-only";
 
-    /// <summary>Returns an exit code when a flag was handled, <c>null</c> when none was present.</summary>
-    public static int? TryRun(string[] args, AppPasswordStore store, Func<string, bool> accountExists, TextWriter output)
+    private const string Usage =
+        "Usage:\n" +
+        $"  {AddFlag} <device> [{AccountFlag} <name>] [{ReadOnlyFlag}]\n" +
+        $"  {ListFlag}\n" +
+        $"  {RevokeFlag} <id>";
+
+    /// <summary>
+    /// Returns an exit code when an <c>--imap-</c> flag was present, <c>null</c> when none was.
+    /// </summary>
+    /// <param name="resolveAccountId">Maps an account name to its id, or null when no such account is exposed.</param>
+    /// <param name="accountName">Maps an account id to its current name, or null when it no longer exists.</param>
+    public static int? TryRun(string[] args, AppPasswordStore store, Func<string, string?> resolveAccountId,
+        Func<string, string?> accountName, TextWriter output)
     {
-        if (args.Contains(AddFlag)) return Add(args, store, accountExists, output);
-        if (args.Contains(ListFlag)) return List(store, output);
-        if (args.Contains(RevokeFlag)) return Revoke(args, store, output);
-        return null;
+        if (!args.Any(a => a.StartsWith(Prefix, StringComparison.Ordinal))) return null;
+        if (!TryParse(args, out var flags))
+        {
+            output.WriteLine(Usage);
+            return 2;
+        }
+
+        if (!flags.ContainsKey(AddFlag) && (flags.ContainsKey(AccountFlag) || flags.ContainsKey(ReadOnlyFlag)))
+        {
+            output.WriteLine($"{AccountFlag} and {ReadOnlyFlag} are only valid with {AddFlag}.");
+            output.WriteLine(Usage);
+            return 2;
+        }
+
+        try
+        {
+            if (flags.ContainsKey(AddFlag)) return Add(flags, store, resolveAccountId, output);
+            if (flags.ContainsKey(ListFlag)) return List(store, accountName, output);
+            return Revoke(flags[RevokeFlag], store, output);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // The store refuses to overwrite a password file it cannot parse; the message names the file.
+            output.WriteLine(ex.Message);
+            return 1;
+        }
     }
 
-    private static int Add(string[] args, AppPasswordStore store, Func<string, bool> accountExists, TextWriter output)
+    /// <summary>
+    /// Collects every <c>--imap-</c> flag and its value (null when it has none). False for an unknown
+    /// <c>--imap-</c> flag, or a value given to a flag that takes none.
+    /// </summary>
+    private static bool TryParse(string[] args, out Dictionary<string, string?> flags)
     {
-        var device = ValueAfter(args, AddFlag)?.Trim();
+        flags = new Dictionary<string, string?>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (!args[i].StartsWith(Prefix, StringComparison.Ordinal)) continue;
+            var eq = args[i].IndexOf('=');
+            var name = eq < 0 ? args[i] : args[i][..eq];
+            var inline = eq < 0 ? null : args[i][(eq + 1)..];
+            switch (name)
+            {
+                case AddFlag or RevokeFlag or AccountFlag:
+                    if (inline is null && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                        inline = args[++i];
+                    flags[name] = inline;
+                    break;
+                case ListFlag or ReadOnlyFlag when inline is null:
+                    flags[name] = null;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static int Add(Dictionary<string, string?> flags, AppPasswordStore store,
+        Func<string, string?> resolveAccountId, TextWriter output)
+    {
+        var device = flags[AddFlag]?.Trim();
         if (string.IsNullOrEmpty(device))
         {
             output.WriteLine($"{AddFlag} needs a device name, for example: {AddFlag} \"Laptop\"");
             return 2;
         }
 
-        string? account = null;
-        if (args.Contains(AccountFlag))
+        string? account = null, accountId = null;
+        if (flags.TryGetValue(AccountFlag, out var accountValue))
         {
-            account = ValueAfter(args, AccountFlag)?.Trim();
-            if (string.IsNullOrEmpty(account) || !accountExists(account))
+            account = accountValue?.Trim();
+            if (string.IsNullOrEmpty(account) || resolveAccountId(account) is not { } id)
             {
                 output.WriteLine($"No account named '{account}'. {AccountFlag} must name a configured account.");
                 return 2;
             }
+            accountId = id;
         }
 
-        var readOnly = args.Contains(ReadOnlyFlag);
-        var created = store.Create(device, account, readOnly);
+        var readOnly = flags.ContainsKey(ReadOnlyFlag);
+        var created = store.Create(device, accountId, readOnly);
         output.WriteLine($"Created app password {created.Id} for '{device}'.");
-        output.WriteLine($"Scope: {account ?? "all accounts"}{(readOnly ? " (read-only)" : "")}");
+        output.WriteLine($"Scope: {(account is null ? "all accounts" : $"{account} (account id {accountId})")}{(readOnly ? " (read-only)" : "")}");
         output.WriteLine($"Password: {created.Secret}");
         output.WriteLine("This password is shown only once.");
         return 0;
     }
 
-    private static int List(AppPasswordStore store, TextWriter output)
+    private static int List(AppPasswordStore store, Func<string, string?> accountName, TextWriter output)
     {
         var entries = store.List();
         if (entries.Count == 0)
@@ -62,11 +129,12 @@ public static class AppPasswordCli
         foreach (var e in entries)
         {
             var lastUsed = e.LastUsedAt is null ? "never" : $"{e.LastUsedAt} from {e.LastUsedAddress ?? "unknown"}";
+            var scope = e.AccountScopeId is not { } id ? "all accounts" : accountName(id) ?? $"missing account {id}";
             output.WriteLine(string.Join("  ", new[]
             {
                 e.Id,
                 e.DeviceName,
-                e.AccountScope ?? "all accounts",
+                scope,
                 e.ReadOnly ? "read-only" : null,
                 $"created {e.CreatedAt}",
                 $"last used {lastUsed}",
@@ -75,9 +143,9 @@ public static class AppPasswordCli
         return 0;
     }
 
-    private static int Revoke(string[] args, AppPasswordStore store, TextWriter output)
+    private static int Revoke(string? value, AppPasswordStore store, TextWriter output)
     {
-        var id = ValueAfter(args, RevokeFlag)?.Trim();
+        var id = value?.Trim();
         if (string.IsNullOrEmpty(id))
         {
             output.WriteLine($"{RevokeFlag} needs an app password id (see {ListFlag}).");
@@ -91,14 +159,5 @@ public static class AppPasswordCli
         }
         output.WriteLine($"No app password with id {id}");
         return 1;
-    }
-
-    /// <summary>The argument following <paramref name="flag"/>, or null when absent or itself a flag.</summary>
-    private static string? ValueAfter(string[] args, string flag)
-    {
-        var i = Array.IndexOf(args, flag);
-        if (i < 0 || i + 1 >= args.Length) return null;
-        var value = args[i + 1];
-        return value.StartsWith("--", StringComparison.Ordinal) ? null : value;
     }
 }

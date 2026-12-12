@@ -182,4 +182,26 @@ public class MailboxNamespaceTests : IDisposable
         Assert.DoesNotContain(Ns.List(Unified, "", "%"), e => e.Name == "Nohost");
         Assert.Null(Ns.ResolveAccountId("Nohost"));
     }
+
+    [Fact] public void IsExposed_IsByIdAndFollowsEnabledAndHost()
+    {
+        Assert.True(Ns.IsExposed(WorkId));
+        Assert.False(Ns.IsExposed(OffId));                 // disabled
+        Assert.False(Ns.IsExposed("Work"));                // a name is not an id
+        Assert.False(Ns.IsExposed("nope"));
+        Accounts.Insert("a98", "Nohost", "", 993, null, 587, false,
+            "alice@example.test", "password", "enc", "generic", null);
+        Assert.False(Ns.IsExposed("a98"));
+    }
+
+    [Fact] public void TopLevelName_FollowsRenamesAndCaseSuffixes()
+    {
+        Assert.Equal("Work", Ns.TopLevelName(WorkId));
+        var lower = AddAccount("work");
+        Assert.Equal("work (2)", Ns.TopLevelName(lower));
+        Accounts.Update(WorkId, "Office", null, null, null, null, null, null, null);
+        Assert.Equal("Office", Ns.TopLevelName(WorkId));
+        Assert.Equal("work", Ns.TopLevelName(lower));
+        Assert.Null(Ns.TopLevelName(OffId));
+    }
 }
