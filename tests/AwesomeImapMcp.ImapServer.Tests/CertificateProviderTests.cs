@@ -104,4 +104,86 @@ public sealed class CertificateProviderTests : IDisposable
         var p = new CertificateProvider(new ImapServerConfig { CertPath = CertPath }, Logger);
         Assert.False(p.HasConfiguredCertificate);
     }
+
+    // --- Missing configured files ---
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MissingConfiguredFileAtFirstLoad_ThrowsNamingThePath_AndLogs(bool certMissing)
+    {
+        var p = New(_pem1);
+        var missing = certMissing ? CertPath : KeyPath;
+        File.Delete(missing);
+        var ex = Assert.Throws<InvalidOperationException>(() => p.GetCurrent());
+        Assert.Contains(missing, ex.Message);
+        Assert.Contains(missing, Assert.Single(Logger.Errors));
+        Assert.Throws<InvalidOperationException>(() => p.GetCurrent());
+        Assert.Single(Logger.Errors);      // logged once per state, not per connection
+    }
+
+    [Fact] public void MissingConfiguredFileAfterALoad_KeepsTheLastGoodCertificate()
+    {
+        var p = New(_pem1); p.GetCurrent();
+        File.Delete(KeyPath);
+        Assert.Equal("CN=one.example.test", p.GetCurrent().Subject);
+        Assert.Contains(KeyPath, Assert.Single(Logger.Errors));
+    }
+
+    // --- Persisted self-signed certificate ---
+
+    private string SelfSignedDir => Path.Combine(_dir, "data");
+    private string PersistedCert => Path.Combine(SelfSignedDir, CertificateProvider.SelfSignedCertFileName);
+    private string PersistedKey => Path.Combine(SelfSignedDir, CertificateProvider.SelfSignedKeyFileName);
+    private CertificateProvider NewSelfSigned() => new(new ImapServerConfig(), Logger, SelfSignedDir);
+
+    [Fact] public void SelfSigned_IsPersisted_AndReusedByTheNextProvider()
+    {
+        var first = NewSelfSigned().GetCurrent();
+        Assert.True(File.Exists(PersistedCert));
+        Assert.True(File.Exists(PersistedKey));
+        var second = NewSelfSigned().GetCurrent();
+        Assert.Equal(first.Thumbprint, second.Thumbprint);
+        Assert.True(second.HasPrivateKey);
+        Assert.Contains("localhost", second.Subject);
+    }
+
+    [Fact] public void SelfSigned_FilesAreOwnerOnly()
+    {
+        if (OperatingSystem.IsWindows()) return;   // POSIX permissions only
+        NewSelfSigned().GetCurrent();
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(PersistedKey));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(PersistedCert));
+    }
+
+    [Fact] public void SelfSigned_NearExpiry_IsReplaced()
+    {
+        Directory.CreateDirectory(SelfSignedDir);
+        string oldThumbprint;
+        using (var rsa = RSA.Create(2048))
+        {
+            var req = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-300), DateTimeOffset.UtcNow.AddDays(10));
+            oldThumbprint = cert.Thumbprint;
+            File.WriteAllText(PersistedCert, cert.ExportCertificatePem());
+            File.WriteAllText(PersistedKey, rsa.ExportPkcs8PrivateKeyPem());
+        }
+
+        var fresh = NewSelfSigned().GetCurrent();
+        Assert.NotEqual(oldThumbprint, fresh.Thumbprint);
+        Assert.True(fresh.NotAfter > DateTime.Now.AddDays(300));
+        Assert.Equal(fresh.Thumbprint, NewSelfSigned().GetCurrent().Thumbprint);   // the replacement was persisted
+    }
+
+    [Fact] public void SelfSigned_GarbagePersistedFile_IsReplaced_WithAWarning()
+    {
+        var original = NewSelfSigned().GetCurrent();
+        File.WriteAllText(PersistedCert, "not a certificate");
+
+        var fresh = NewSelfSigned().GetCurrent();
+        Assert.NotEqual(original.Thumbprint, fresh.Thumbprint);
+        Assert.Contains(Logger.Messages, m => m.Contains("regenerating"));
+        Assert.Empty(Logger.Errors);
+        Assert.Equal(fresh.Thumbprint, NewSelfSigned().GetCurrent().Thumbprint);
+    }
 }
