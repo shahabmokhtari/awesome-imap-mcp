@@ -516,7 +516,7 @@ awesome-imap-mcp --imap-list-passwords
 awesome-imap-mcp --imap-revoke-password <id>
 ```
 
-The password is shown once; only a salted hash is stored, in `imap-app-passwords.json` beside `accounts.json`, and any password can be revoked (changes take effect on a running server without a restart). A password scoped with `--imap-account` is tied to that account itself, so renaming the account keeps it working and disabling or deleting the account stops it. Then add an account in your mail app with:
+The password is shown once; only a salted hash is stored, in `imap-app-passwords.json` beside `accounts.json`, and any password can be revoked (changes take effect on a running server without a restart). A password scoped with `--imap-account` is bound to that account's id and creation time: renaming the account keeps it working, it stops working when that account is disabled or deleted, and it does not pass to an account created later, even one with the same name. Then add an account in your mail app with:
 
 | Setting | Value |
 |---------|-------|
