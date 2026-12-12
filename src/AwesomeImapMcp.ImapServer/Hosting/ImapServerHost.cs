@@ -31,6 +31,7 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     private readonly Dictionary<IPAddress, int> _perAddress = [];
     private readonly HashSet<Task> _clientTasks = [];
     private int _activeSessions;
+    private int _pendingHandshakes;
     private int _boundPort;
 
     private CancellationTokenSource? _listenerCts;
@@ -45,7 +46,14 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     /// <summary>The port in use while listening (the real port when configured as 0); null otherwise.</summary>
     public int? BoundPort => Volatile.Read(ref _boundPort) is var p and not 0 ? p : null;
 
+    /// <summary>Established sessions: past the TLS handshake and holding a session slot.</summary>
     public int ActiveSessions => Volatile.Read(ref _activeSessions);
+
+    /// <summary>Connections the host is currently tracking, in any state (handshaking or in session).</summary>
+    public int TrackedConnections { get { lock (_countGate) return _clientTasks.Count; } }
+
+    /// <summary>Most connections allowed in the TLS handshake at once; further ones are closed without TLS.</summary>
+    public int MaxPendingHandshakes { get; set; } = SessionLimits.MaxPendingHandshakes;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -235,26 +243,35 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
                 continue;
             }
 
-            Task task = null!;
-            task = Task.Run(async () =>
+            // Start and register under one lock: the task's own removal (in finally) waits for the add.
+            lock (_countGate)
             {
-                try { await HandleClientAsync(client, ct).ConfigureAwait(false); }
-                finally { lock (_countGate) _clientTasks.Remove(task); }
-            }, CancellationToken.None);
-            lock (_countGate) _clientTasks.Add(task);
+                Task task = null!;
+                task = Task.Run(async () =>
+                {
+                    try { await HandleClientAsync(client, ct).ConfigureAwait(false); }
+                    finally { lock (_countGate) _clientTasks.Remove(task); }
+                }, CancellationToken.None);
+                _clientTasks.Add(task);
+            }
         }
     }
 
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
         IPAddress? address = null;
-        var counted = false;
+        var tracked = false;       // counted against its address
+        var handshaking = false;   // counted in the pending-handshake total
+        var hasSlot = false;       // holds a session slot
         SslStream? ssl = null;
         try
         {
             address = (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
             if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            counted = TryAdmit(address);
+            if (!TryTrack(address))
+                return;   // per-address or pending-handshake cap: close without TLS
+            tracked = true;
+            handshaking = true;
 
             client.NoDelay = true;
             ssl = new SslStream(client.GetStream(), false);
@@ -270,7 +287,8 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
                 }, handshake.Token).ConfigureAwait(false);
             }
 
-            if (!counted)
+            hasSlot = TryTakeSessionSlot(ref handshaking);
+            if (!hasSlot)
             {
                 using var writeTimer = new CancellationTokenSource(ByeWriteTimeout, time);
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(ct, writeTimer.Token);
@@ -293,35 +311,54 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
         }
         finally
         {
-            if (counted) Release(address!);
+            Release(address, tracked, handshaking, hasSlot);
             if (ssl is not null) await ssl.DisposeAsync().ConfigureAwait(false);
             client.Dispose();
         }
     }
 
-    /// <summary>Reserves a session slot; false when over the total or per-address cap.</summary>
-    private bool TryAdmit(IPAddress address)
+    /// <summary>
+    /// Counts a new connection against its address (any state) and the pending-handshake total.
+    /// False when either cap is reached; nothing is counted then.
+    /// </summary>
+    private bool TryTrack(IPAddress address)
     {
         lock (_countGate)
         {
             _perAddress.TryGetValue(address, out var forAddress);
-            if (_activeSessions >= config.ImapServer.MaxSessions || forAddress >= SessionLimits.MaxSessionsPerAddress)
+            if (forAddress >= SessionLimits.MaxSessionsPerAddress || _pendingHandshakes >= MaxPendingHandshakes)
                 return false;
             _perAddress[address] = forAddress + 1;
+            _pendingHandshakes++;
+            return true;
+        }
+    }
+
+    /// <summary>Ends the handshake stage and takes a total session slot if one is free.</summary>
+    private bool TryTakeSessionSlot(ref bool handshaking)
+    {
+        lock (_countGate)
+        {
+            _pendingHandshakes--;
+            handshaking = false;
+            if (_activeSessions >= config.ImapServer.MaxSessions)
+                return false;
             Interlocked.Increment(ref _activeSessions);
             return true;
         }
     }
 
-    private void Release(IPAddress address)
+    private void Release(IPAddress? address, bool tracked, bool handshaking, bool hasSlot)
     {
+        if (!tracked) return;
         lock (_countGate)
         {
-            if (_perAddress.TryGetValue(address, out var n))
+            if (address is not null && _perAddress.TryGetValue(address, out var n))
             {
                 if (n <= 1) _perAddress.Remove(address); else _perAddress[address] = n - 1;
             }
-            Interlocked.Decrement(ref _activeSessions);
+            if (handshaking) _pendingHandshakes--;
+            if (hasSlot) Interlocked.Decrement(ref _activeSessions);
         }
     }
 }

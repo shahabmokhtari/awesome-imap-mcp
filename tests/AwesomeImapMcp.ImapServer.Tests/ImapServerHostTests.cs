@@ -9,6 +9,7 @@ using AwesomeImapMcp.ImapClient.Repositories;
 using AwesomeImapMcp.ImapServer.Auth;
 using AwesomeImapMcp.ImapServer.Hosting;
 using AwesomeImapMcp.ImapServer.Mailboxes;
+using AwesomeImapMcp.ImapServer.Session;
 using MailKit;
 using MailImapClient = MailKit.Net.Imap.ImapClient;
 using MailKit.Security;
@@ -207,16 +208,88 @@ public class ImapServerHostTests : IAsyncLifetime
 
     [Fact] public async Task Loopback_AlsoListensOnIPv6_WhenAvailable()
     {
+        if (!CanBindIPv6Loopback()) return;   // no usable ::1 on this machine, so the host rightly skips it
         await StartAsync();
-        if (!Socket.OSSupportsIPv6) return;
+        using var c = new MailImapClient { ServerCertificateValidationCallback = (_, _, _, _) => true, Timeout = 5000 };
+        await c.ConnectAsync("::1", Host.BoundPort!.Value, SecureSocketOptions.SslOnConnect);
+        await c.AuthenticateAsync("mail", Secret);
+    }
+
+    private static bool CanBindIPv6Loopback()
+    {
+        if (!Socket.OSSupportsIPv6) return false;
         try
         {
-            using var tcp = new TcpClient(AddressFamily.InterNetworkV6);
-            await tcp.ConnectAsync(IPAddress.IPv6Loopback, Host.BoundPort!.Value);
+            using var s = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+            s.Bind(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+            return true;
         }
-        catch (SocketException)
+        catch (SocketException) { return false; }
+    }
+
+    private async Task<bool> TlsHandshakeSucceedsAsync()
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value);
+        using var ssl = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "localhost" }, cts.Token); return true; }
+        catch (Exception ex) when (ex is IOException or System.Security.Authentication.AuthenticationException
+                                       or SocketException or OperationCanceledException) { return false; }
+    }
+
+    [Fact] public async Task ChurnedConnections_AreNotLeftTracked()
+    {
+        await StartAsync();
+        for (var i = 0; i < 200; i++)
         {
-            // ::1 can legitimately be unavailable (or its port taken); the host tolerates that.
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value);
+            tcp.Client.Close(0);   // RST before any TLS
         }
+        await WaitUntil(() => Host.TrackedConnections == 0);
+        Assert.Equal(0, Host.ActiveSessions);
+    }
+
+    [Fact] public async Task PerAddressCap_ClosesNinthConnectionWithoutTls_AndFreesOnDisconnect()
+    {
+        Config.ImapServer.MaxSessions = 100; await StartAsync();
+        var clients = new List<MailImapClient>();
+        for (var i = 0; i < SessionLimits.MaxSessionsPerAddress; i++) clients.Add(await ConnectAsync());
+        await WaitUntil(() => Host.ActiveSessions == SessionLimits.MaxSessionsPerAddress);
+
+        Assert.False(await TlsHandshakeSucceedsAsync());
+
+        clients[0].Dispose();
+        await WaitUntil(() => Host.ActiveSessions == SessionLimits.MaxSessionsPerAddress - 1);
+        Assert.True(await TlsHandshakeSucceedsAsync());
+        foreach (var c in clients.Skip(1)) c.Dispose();
+    }
+
+    [Fact] public async Task IdlePreHandshakeSocket_DoesNotConsumeSessionSlot()
+    {
+        Config.ImapServer.MaxSessions = 1; await StartAsync();
+        using var idle = new TcpClient(); await idle.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value);
+        await WaitUntil(() => Host.TrackedConnections == 1);
+        Assert.Equal(0, Host.ActiveSessions);
+        using var c = await ConnectAsync(); await c.AuthenticateAsync("mail", Secret);
+        Assert.Equal(1, Host.ActiveSessions);
+    }
+
+    [Fact] public async Task PendingHandshakeCap_ClosesExtraConnectionWithoutTls()
+    {
+        Host.MaxPendingHandshakes = 2; await StartAsync();
+        var idle = new List<TcpClient>();
+        for (var i = 0; i < 2; i++)
+        {
+            var t = new TcpClient(); await t.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value); idle.Add(t);
+        }
+        await WaitUntil(() => Host.TrackedConnections == 2);
+
+        Assert.False(await TlsHandshakeSucceedsAsync());
+
+        foreach (var t in idle) t.Dispose();
+        await WaitUntil(() => Host.TrackedConnections == 0);
+        Assert.True(await TlsHandshakeSucceedsAsync());
     }
 }
