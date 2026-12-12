@@ -140,4 +140,46 @@ public class MailboxNamespaceTests : IDisposable
         Accounts.SetEnabled(WorkId, false);
         Assert.DoesNotContain(Ns.List(Unified, "", "*"), e => e.Name.StartsWith("Work"));
     }
+
+    [Fact] public void GeneratedSuffixNames_NeverCollide()
+    {
+        AddAccount("work");
+        AddAccount("Work (2)");
+        var top = Ns.List(Unified, "", "%").Select(e => e.Name).Where(n => n != "INBOX" && n != "Personal").ToList();
+        Assert.Equal(3, top.Count);
+        Assert.Equal(3, top.Select(n => n.ToLowerInvariant()).Distinct().Count());
+        Assert.Equal(3, top.Select(n => Ns.ResolveAccountId(n)).Distinct().Count());
+        Assert.DoesNotContain(null, top.Select(n => Ns.ResolveAccountId(n)));
+    }
+
+    [Fact] public void AccountNamedInbox_DoesNotCollideWithRootInbox()
+    {
+        var id = AddAccount("Inbox");
+        Folders.Insert(id, "Stuff", "Stuff", null, "/");
+        var all = Ns.List(Unified, "", "*").ToDictionary(e => e.Name);
+        Assert.Equal(["\\HasNoChildren"], all["INBOX"].Attributes);
+        Assert.Null(Ns.Resolve(Unified, "INBOX")!.UpstreamPath);
+        Assert.Contains("Inbox (2)", all.Keys);
+        Assert.Contains("Inbox (2)/Stuff", all.Keys);
+        Assert.Equal(id, Ns.ResolveAccountId("inbox (2)"));
+    }
+
+    [Fact] public void FoldersMappingToSameName_AreBothReachable()
+    {
+        var id = AddAccount("Dots");
+        Folders.Insert(id, "a/b", null, null, ".");
+        Folders.Insert(id, "a_b", null, null, ".");
+        var scope = new SessionScope(id, false);
+        Assert.Equal(["a_b", "a_b (2)"], Ns.List(scope, "", "*").Select(e => e.Name));
+        var paths = new[] { "a_b", "a_b (2)" }.Select(n => Ns.Resolve(scope, n)!.UpstreamPath).ToList();
+        Assert.Equal(["a/b", "a_b"], paths);
+    }
+
+    [Fact] public void EnabledAccountWithEmptyImapHost_IsNotExposed()
+    {
+        Accounts.Insert("a99", "Nohost", "", 993, null, 587, false,
+            "alice@example.test", "password", "enc", "generic", null);
+        Assert.DoesNotContain(Ns.List(Unified, "", "%"), e => e.Name == "Nohost");
+        Assert.Null(Ns.ResolveAccountId("Nohost"));
+    }
 }

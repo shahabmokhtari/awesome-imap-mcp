@@ -53,15 +53,17 @@ public sealed class MailboxNamespace(AccountRepository accounts, FolderRepositor
     private List<(string Id, string TopName)> ExposedAccounts()
     {
         var result = new List<(string Id, string TopName)>();
-        var used = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        // INBOX is reserved for the unified root entry.
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Inbox };
         foreach (var a in accounts.GetAll()
                      .Where(a => a.Enabled && !string.IsNullOrWhiteSpace(a.ImapHost))
                      .OrderBy(a => a.Id, StringComparer.Ordinal))
         {
             var top = a.Name.Replace('/', '_');
-            var n = used.GetValueOrDefault(top) + 1;
-            used[top] = n;
-            result.Add((a.Id, n == 1 ? top : $"{top} ({n})"));
+            var candidate = top;
+            for (var n = 2; !used.Add(candidate); n++)
+                candidate = $"{top} ({n})";
+            result.Add((a.Id, candidate));
         }
         return result;
     }
@@ -105,7 +107,7 @@ public sealed class MailboxNamespace(AccountRepository accounts, FolderRepositor
     private IEnumerable<Node> AccountNodes(string accountId, string namePrefix)
     {
         var byName = new Dictionary<string, Node>(StringComparer.Ordinal);
-        foreach (var f in folders.GetByAccount(accountId))
+        foreach (var f in folders.GetByAccount(accountId).OrderBy(f => f.Path, StringComparer.Ordinal))
         {
             var segments = f.Delimiter.Length > 0
                 ? f.Path.Split(f.Delimiter)
@@ -121,9 +123,13 @@ public sealed class MailboxNamespace(AccountRepository accounts, FolderRepositor
                 byName.TryAdd(parent, new Node(parent, accountId, null, null));
             }
 
+            // A real folder replaces a placeholder of the same name; two real folders
+            // mapping to one name are disambiguated by path order (first keeps the name).
             var name = namePrefix + string.Join(Delimiter, segments);
-            if (!byName.TryGetValue(name, out var existing) || existing.UpstreamPath is null)
-                byName[name] = new Node(name, accountId, f.Path, f.Role);
+            var baseName = name;
+            for (var n = 2; byName.TryGetValue(name, out var existing) && existing.UpstreamPath is not null; n++)
+                name = $"{baseName} ({n})";
+            byName[name] = new Node(name, accountId, f.Path, f.Role);
         }
         return byName.Values;
     }
