@@ -106,6 +106,39 @@ public class OAuthTokenEntry
 }
 
 /// <summary>
+/// A per-device app password for the IMAP server front-end. Only a salted hash is stored.
+/// </summary>
+public class ImapAppPasswordEntry
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = string.Empty;
+
+    [JsonPropertyName("salt")]
+    public string Salt { get; set; } = string.Empty;
+
+    [JsonPropertyName("hash")]
+    public string Hash { get; set; } = string.Empty;
+
+    [JsonPropertyName("account_scope")]
+    public string? AccountScope { get; set; }
+
+    [JsonPropertyName("read_only")]
+    public bool ReadOnly { get; set; }
+
+    [JsonPropertyName("created_at")]
+    public string CreatedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("last_used_at")]
+    public string? LastUsedAt { get; set; }
+
+    [JsonPropertyName("last_used_address")]
+    public string? LastUsedAddress { get; set; }
+}
+
+/// <summary>
 /// Root JSON model for accounts.json, containing both accounts and OAuth tokens.
 /// </summary>
 public class AccountsData
@@ -115,6 +148,9 @@ public class AccountsData
 
     [JsonPropertyName("oauth_tokens")]
     public List<OAuthTokenEntry> OAuthTokens { get; set; } = [];
+
+    [JsonPropertyName("imap_app_passwords")]
+    public List<ImapAppPasswordEntry> ImapAppPasswords { get; set; } = [];
 }
 
 /// <summary>
