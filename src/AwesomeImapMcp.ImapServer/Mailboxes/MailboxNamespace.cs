@@ -36,6 +36,14 @@ public sealed class MailboxNamespace(AccountRepository accounts, FolderRepositor
     public bool IsExposed(string accountId) =>
         accounts.GetById(accountId) is { Enabled: true } a && !string.IsNullOrWhiteSpace(a.ImapHost);
 
+    /// <summary>
+    /// True when the account with this id is exposed and was created at <paramref name="createdAt"/>,
+    /// i.e. it is the same account, not a later one that reused the id.
+    /// </summary>
+    public bool IsExposed(string accountId, string createdAt) =>
+        accounts.GetById(accountId) is { Enabled: true } a && !string.IsNullOrWhiteSpace(a.ImapHost)
+        && string.Equals(a.CreatedAt, createdAt, StringComparison.Ordinal);
+
     /// <summary>The account's current top-level mailbox name, or null when it is not exposed.</summary>
     public string? TopLevelName(string accountId) =>
         ExposedAccounts().FirstOrDefault(a => a.Id == accountId).TopName;

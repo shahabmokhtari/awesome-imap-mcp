@@ -8,9 +8,20 @@ namespace AwesomeImapMcp.ImapServer.Auth;
 
 public sealed record CreatedAppPassword(string Id, string Secret);
 
-/// <summary>What an app password grants. <c>AccountScopeId</c> is an account id; null = every account.</summary>
+/// <summary>
+/// The one account a password is limited to: its id and its creation time. Ids can be derived from
+/// names, so a deleted account re-added under the same name gets the same id back; the creation
+/// time tells the two apart.
+/// </summary>
+public sealed record ScopedAccount(string Id, string CreatedAt);
+
+/// <summary>
+/// What an app password grants. <c>AccountScopeId</c> is an account id (null = every account) and
+/// <c>AccountCreatedAt</c> that account's creation time when the password was made; a scope without
+/// a creation time matches no account.
+/// </summary>
 public sealed record AppPasswordInfo(string Id, string DeviceName, string? AccountScopeId, bool ReadOnly,
-    string CreatedAt, string? LastUsedAt, string? LastUsedAddress);
+    string CreatedAt, string? LastUsedAt, string? LastUsedAddress, string? AccountCreatedAt = null);
 
 /// <summary>One stored app password. Only a salted hash of the secret is kept.</summary>
 internal sealed class AppPasswordEntry
@@ -21,6 +32,8 @@ internal sealed class AppPasswordEntry
     [JsonPropertyName("hash")] public string Hash { get; set; } = string.Empty;
     /// <summary>The id of the one account this password opens; null = every account.</summary>
     [JsonPropertyName("account_scope")] public string? AccountScope { get; set; }
+    /// <summary>The scoped account's creation time when the password was made.</summary>
+    [JsonPropertyName("account_created_at")] public string? AccountCreatedAt { get; set; }
     [JsonPropertyName("read_only")] public bool ReadOnly { get; set; }
     [JsonPropertyName("created_at")] public string CreatedAt { get; set; } = string.Empty;
     [JsonPropertyName("last_used_at")] public string? LastUsedAt { get; set; }
@@ -65,6 +78,7 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
     private List<AppPasswordEntry> _entries = [];
     private FileStamp? _stamp;          // null until the first load
     private FileStamp? _corruptStamp;   // the file state last found unreadable (logged once)
+    private bool _unreadable;           // the current file state could not be loaded
 
     private readonly record struct FileStamp(bool Exists, DateTime LastWriteUtc, long Length);
 
@@ -75,10 +89,18 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
     /// <summary>Id generator; replaceable so tests can force a collision.</summary>
     internal Func<string> NewId { get; init; } = () => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4));
 
-    public CreatedAppPassword Create(string deviceName, string? accountScopeId = null, bool readOnly = false)
+    /// <summary>Runs right after each file replace; lets tests stand in for another process writing then.</summary>
+    internal Action? AfterWrite { get; init; }
+
+    /// <summary>The password file this store reads and writes.</summary>
+    public string FilePath => filePath;
+
+    public CreatedAppPassword Create(string deviceName, ScopedAccount? scope = null, bool readOnly = false)
     {
         if (string.IsNullOrWhiteSpace(deviceName))
             throw new ArgumentException("A device name is required.", nameof(deviceName));
+        if (scope is not null && (string.IsNullOrWhiteSpace(scope.Id) || string.IsNullOrWhiteSpace(scope.CreatedAt)))
+            throw new ArgumentException("A scoped password needs the account's id and creation time.", nameof(scope));
 
         var secretBytes = RandomNumberGenerator.GetBytes(SecretBytes);
         var salt = RandomNumberGenerator.GetBytes(16);
@@ -92,7 +114,8 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
                 DeviceName = deviceName,
                 Salt = Convert.ToBase64String(salt),
                 Hash = Convert.ToBase64String(Hash(salt, secretBytes)),
-                AccountScope = accountScopeId,
+                AccountScope = scope?.Id,
+                AccountCreatedAt = scope?.CreatedAt,
                 ReadOnly = readOnly,
                 CreatedAt = Timestamp(),
             });
@@ -128,17 +151,41 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
         return match;
     }
 
+    /// <summary>The stored passwords; empty when the file cannot be read (see <see cref="TryList"/>).</summary>
     public IReadOnlyList<AppPasswordInfo> List() => Snapshot().Select(ToInfo).ToList();
 
+    /// <summary>Like <see cref="List"/>, but false (and empty) when the file exists and cannot be read or parsed.</summary>
+    public bool TryList(out IReadOnlyList<AppPasswordInfo> entries)
+    {
+        lock (_gate)
+        {
+            entries = Snapshot().Select(ToInfo).ToList();
+            return !_unreadable;
+        }
+    }
+
+    /// <summary>
+    /// Removes the password. Another process writing a stale copy at the same moment can bring it
+    /// back, so the file is re-read after each write and the removal repeated, up to three times.
+    /// True only when the final read shows it gone; false when it never existed or kept returning.
+    /// </summary>
     public bool Revoke(string id)
     {
-        var removed = false;
+        const int MaxAttempts = 3;
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            var removed = false;
+            Mutate(entries => removed = entries.RemoveAll(e => e.Id == id) > 0);
+            if (!removed) return attempt > 0;   // gone: never existed, or our last write held
+        }
+
+        var present = false;
         Mutate(entries =>
         {
-            removed = entries.RemoveAll(e => e.Id == id) > 0;
-            return removed;
+            present = entries.Any(e => e.Id == id);
+            return false;
         });
-        return removed;
+        return !present;
     }
 
     public void RecordUse(string id, string remoteAddress)
@@ -164,7 +211,8 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
             if (_stamp != stamp)
             {
                 // An unreadable file reads as empty: every login fails rather than trusting stale data.
-                _entries = TryLoad(stamp, out var loaded) ? loaded : [];
+                _unreadable = !TryLoad(stamp, out var loaded);
+                _entries = _unreadable ? [] : loaded;
                 _stamp = stamp;
             }
             return _entries;
@@ -184,11 +232,13 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
             {
                 _entries = [];
                 _stamp = stamp;
+                _unreadable = true;
                 throw new InvalidOperationException(
                     $"The IMAP app-password file {filePath} cannot be read or parsed; refusing to overwrite it. " +
                     "Fix or remove the file, then try again.");
             }
 
+            _unreadable = false;
             if (!change(entries))
             {
                 _entries = entries;
@@ -197,9 +247,14 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
             }
 
             var json = JsonSerializer.Serialize(new AppPasswordFile { ImapAppPasswords = [.. entries] }, WriteOptions);
-            OwnerOnlyFile.WriteAllTextAtomic(filePath, json);
+            // Stamp what we wrote, taken from the temp file before the rename: reading the target
+            // afterwards could pick up another process's replace and wrongly label it as ours.
+            FileStamp written = default;
+            OwnerOnlyFile.WriteAllTextAtomic(filePath, json,
+                temp => written = new FileStamp(true, temp.LastWriteTimeUtc, temp.Length));
             _entries = entries;
-            _stamp = ReadStamp();
+            _stamp = written;
+            AfterWrite?.Invoke();
         }
     }
 
@@ -250,7 +305,7 @@ public sealed class AppPasswordStore(string filePath, TimeProvider time, ILogger
     private string Timestamp() => time.GetUtcNow().ToString("O", CultureInfo.InvariantCulture);
 
     private static AppPasswordInfo ToInfo(AppPasswordEntry e) =>
-        new(e.Id, e.DeviceName, e.AccountScope, e.ReadOnly, e.CreatedAt, e.LastUsedAt, e.LastUsedAddress);
+        new(e.Id, e.DeviceName, e.AccountScope, e.ReadOnly, e.CreatedAt, e.LastUsedAt, e.LastUsedAddress, e.AccountCreatedAt);
 
     private static byte[] Hash(byte[] salt, byte[] secret) => SHA256.HashData([.. salt, .. secret]);
 

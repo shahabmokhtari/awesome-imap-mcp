@@ -7,7 +7,7 @@ public class AppPasswordCliTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("pw_cli_test_").FullName;
     private readonly FakeTime _time = new(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
-    private readonly Dictionary<string, string> _accounts = new() { ["a1"] = "Work" };
+    private readonly Dictionary<string, (string Name, string CreatedAt)> _accounts = new() { ["a1"] = ("Work", "2026-01-01 00:00:00") };
     private string FilePath => Path.Combine(_dir, "imap-app-passwords.json");
     private AppPasswordStore Store { get; }
 
@@ -20,8 +20,9 @@ public class AppPasswordCliTests : IDisposable
 
     private int? Run(string[] args, StringWriter o) =>
         AppPasswordCli.TryRun(args, Store,
-            name => _accounts.FirstOrDefault(a => a.Value.Equals(name, StringComparison.OrdinalIgnoreCase)).Key,
-            id => _accounts.GetValueOrDefault(id), o);
+            name => _accounts.Where(a => a.Value.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                .Select(a => new ScopedAccount(a.Key, a.Value.CreatedAt)).FirstOrDefault(),
+            scope => _accounts.TryGetValue(scope.Id, out var a) && a.CreatedAt == scope.CreatedAt ? a.Name : null, o);
 
     [Fact] public void Add_PrintsSecretOnce_AndItVerifies()
     {
@@ -38,7 +39,7 @@ public class AppPasswordCliTests : IDisposable
     {
         Run(["--imap-add-password", "Phone", "--imap-account", "Work", "--imap-read-only"], new StringWriter());
         var e = Store.List().Single();
-        Assert.Equal(("a1", true), (e.AccountScopeId, e.ReadOnly));
+        Assert.Equal(("a1", "2026-01-01 00:00:00", true), (e.AccountScopeId, e.AccountCreatedAt, e.ReadOnly));
     }
 
     [Fact] public void Add_AcceptsFlagEqualsValue()
@@ -109,8 +110,8 @@ public class AppPasswordCliTests : IDisposable
 
     [Fact] public void List_ShowsTheScopedAccountsCurrentName_AndReadOnly()
     {
-        Store.Create("Phone", "a1", readOnly: true);
-        _accounts["a1"] = "Office";   // renamed since the password was created
+        Store.Create("Phone", new ScopedAccount("a1", "2026-01-01 00:00:00"), readOnly: true);
+        _accounts["a1"] = ("Office", "2026-01-01 00:00:00");   // renamed since the password was created
         var o = new StringWriter();
         Run(["--imap-list-passwords"], o);
         Assert.Contains("Office", o.ToString());
@@ -119,10 +120,35 @@ public class AppPasswordCliTests : IDisposable
 
     [Fact] public void List_ShowsMissingAccount_WhenTheScopeNoLongerResolves()
     {
-        Store.Create("Phone", "a9");
+        Store.Create("Phone", new ScopedAccount("a9", "2026-01-01 00:00:00"));
         var o = new StringWriter();
         Run(["--imap-list-passwords"], o);
         Assert.Contains("missing account a9", o.ToString());
+    }
+
+    [Fact] public void List_ShowsMissingAccount_WhenTheIdNowBelongsToANewerAccount()
+    {
+        Store.Create("Phone", new ScopedAccount("a1", "2026-01-01 00:00:00"));
+        _accounts["a1"] = ("Work", "2026-02-01 00:00:00");   // deleted and re-added under the same id
+        var o = new StringWriter();
+        Run(["--imap-list-passwords"], o);
+        Assert.Contains("missing account a1", o.ToString());
+        Assert.DoesNotContain("Work", o.ToString());
+    }
+
+    [Theory]
+    [InlineData("--imap-list-passwords")]
+    [InlineData("--imap-add-password", "Laptop")]
+    [InlineData("--imap-revoke-password", "0badc0de")]
+    public void CorruptPasswordFile_EveryCommandPrintsOneErrorLine_AndExitsOne(params string[] args)
+    {
+        File.WriteAllText(FilePath, "not json");
+        var o = new StringWriter();
+        Assert.Equal(1, Run(args, o));
+        var lines = o.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Contains(FilePath, Assert.Single(lines));
+        Assert.DoesNotContain("No app passwords", o.ToString());
+        Assert.Equal("not json", File.ReadAllText(FilePath));
     }
 
     [Fact] public void Revoke_KnownAndUnknown()
@@ -134,15 +160,6 @@ public class AppPasswordCliTests : IDisposable
         o = new StringWriter();
         Assert.Equal(1, Run(["--imap-revoke-password", p.Id], o));
         Assert.Contains($"No app password with id {p.Id}", o.ToString());
-    }
-
-    [Fact] public void CorruptPasswordFile_AddFailsCleanly_AndLeavesTheFile()
-    {
-        File.WriteAllText(FilePath, "not json");
-        var o = new StringWriter();
-        Assert.Equal(1, Run(["--imap-add-password", "Laptop"], o));
-        Assert.Contains(FilePath, o.ToString());
-        Assert.Equal("not json", File.ReadAllText(FilePath));
     }
 
     [Fact] public void NoImapFlags_ReturnsNull() =>

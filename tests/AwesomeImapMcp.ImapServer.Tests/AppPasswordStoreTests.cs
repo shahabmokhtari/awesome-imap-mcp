@@ -87,10 +87,71 @@ public class AppPasswordStoreTests : IDisposable
 
     [Fact] public void ScopeAndReadOnly_RoundTripAcrossReload()
     {
-        var p = New().Create("Phone", accountScopeId: "a1", readOnly: true);
+        var p = New().Create("Phone", new ScopedAccount("a1", "2026-01-01 00:00:00"), readOnly: true);
         var info = New().Verify(p.Secret)!;
         Assert.Equal("a1", info.AccountScopeId);
+        Assert.Equal("2026-01-01 00:00:00", info.AccountCreatedAt);
         Assert.True(info.ReadOnly);
+        Assert.Contains("\"account_created_at\"", File.ReadAllText(FilePath));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void Create_ScopedWithoutCreationTime_Throws(string createdAt) =>
+        Assert.Throws<ArgumentException>(() => New().Create("Phone", new ScopedAccount("a1", createdAt)));
+
+    [Fact] public void ForeignReplaceRightAfterOurWrite_IsNotMistakenForOurOwn()
+    {
+        var b = New();
+        CreatedAppPassword? foreign = null;
+        var a = new AppPasswordStore(FilePath, _time, Logger)
+        {
+            // Another process replaces the file between our rename and anything we do next.
+            AfterWrite = () => foreign ??= b.Create("Phone"),
+        };
+        a.Create("Laptop");
+        Assert.NotNull(foreign);
+        Assert.Equal(foreign!.Id, a.Verify(foreign.Secret)?.Id);
+        Assert.Equal(2, a.List().Count);
+    }
+
+    [Fact] public void Revoke_RemovesAnEntryThatAnInterleavedWriteBroughtBack()
+    {
+        var s0 = New(); var p = s0.Create("Laptop"); s0.Create("Phone");
+        var stale = File.ReadAllBytes(FilePath);
+        var restores = 0;
+        var s = new AppPasswordStore(FilePath, _time, Logger)
+        {
+            // Another process, holding the pre-revoke content, writes it back once.
+            AfterWrite = () => { if (restores++ == 0) File.WriteAllBytes(FilePath, stale); },
+        };
+        Assert.True(s.Revoke(p.Id));
+        Assert.Equal(2, restores);
+        Assert.Null(New().Verify(p.Secret));
+        Assert.Single(New().List());
+    }
+
+    [Fact] public void Revoke_ReturnsFalse_WhenTheEntryKeepsComingBack()
+    {
+        var s0 = New(); var p = s0.Create("Laptop");
+        var stale = File.ReadAllBytes(FilePath);
+        var s = new AppPasswordStore(FilePath, _time, Logger)
+        {
+            AfterWrite = () => File.WriteAllBytes(FilePath, stale),
+        };
+        Assert.False(s.Revoke(p.Id));
+        Assert.NotNull(New().Verify(p.Secret));
+    }
+
+    [Fact] public void TryList_ReportsAnUnreadableFile_WithoutThrowing()
+    {
+        var s = New(); s.Create("Laptop");
+        Assert.True(s.TryList(out var ok)); Assert.Single(ok);
+        File.WriteAllText(FilePath, "not json");
+        Assert.False(s.TryList(out var none)); Assert.Empty(none);
+        Assert.Empty(s.List());
+        Assert.Equal(FilePath, s.FilePath);
     }
 
     [Fact] public void RecordUse_PersistsAtMostOncePerMinute()

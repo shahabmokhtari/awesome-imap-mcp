@@ -24,6 +24,7 @@ public class ImapSessionTests : IAsyncLifetime
     private AppPasswordStore Passwords { get; }
     private LoginThrottle Throttle { get; }
     private AccountRepository Accounts { get; }
+    private AccountsStore AccountsFile { get; }
     private MailboxNamespace Mailboxes { get; }
     private CapturingLogger Logger { get; } = new();
     private ImapTestClient C { get; }
@@ -35,7 +36,7 @@ public class ImapSessionTests : IAsyncLifetime
     {
         var db = new AppDatabase(_dbPath);
         MigrationRunner.Migrate(db);
-        var store = new AccountsStore(_accountsPath);
+        var store = AccountsFile = new AccountsStore(_accountsPath);
         var accounts = Accounts = new AccountRepository(store);
         var folders = new FolderRepository(db);
         Passwords = new AppPasswordStore(Path.Combine(_passwordDir, AppPasswordStore.FileName), Time);
@@ -75,6 +76,8 @@ public class ImapSessionTests : IAsyncLifetime
             try { File.Delete(p); } catch { /* best effort */ }
         try { Directory.Delete(_passwordDir, true); } catch { /* best effort */ }
     }
+
+    private ScopedAccount Scope(string id) => new(id, Accounts.GetById(id)!.CreatedAt);
 
     private void AddAccount(string id, string name) => Accounts.Insert(id, name, "imap.example.test", 993, null, 587, false,
         "alice@example.test", "password", "enc", "generic", null);
@@ -205,19 +208,19 @@ public class ImapSessionTests : IAsyncLifetime
 
     [Fact] public async Task ScopedPassword_CannotOpenAnotherAccount()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         Assert.StartsWith("a1 NO", (await C.Cmd("a1 LOGIN mail+personal " + scoped, advance: LoginThrottle.FailureDelay))[^1]);
     }
 
     [Fact] public async Task ScopedPassword_WithMatchingSuffix_Works()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         await C.Login("mail+work", scoped);
     }
 
     [Fact] public async Task ScopedPassword_WithBareUsername_GetsItsAccountOnly()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         await C.Login("mail", scoped);
         var lines = await C.Cmd("a2 LIST \"\" \"*\"");
         Assert.DoesNotContain(lines, l => l.Contains("Personal"));
@@ -227,7 +230,7 @@ public class ImapSessionTests : IAsyncLifetime
     [Fact] public async Task ScopedPassword_BareUsername_WorksWhenUnifiedLoginIsOff()
     {
         Config.UnifiedLogin = false;
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         await C.Login("mail", scoped);
         var lines = await C.Cmd("a2 LIST \"\" \"*\"");
         Assert.DoesNotContain(lines, l => l.Contains("Personal"));
@@ -265,13 +268,13 @@ public class ImapSessionTests : IAsyncLifetime
 
     [Fact] public async Task ScopedPassword_ForAMissingAccount_Fails()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "gone").Secret;
+        var scoped = Passwords.Create("Phone", new ScopedAccount("gone", "2026-01-01 00:00:00")).Secret;
         Assert.StartsWith("a1 NO", (await C.Cmd("a1 LOGIN mail " + scoped, advance: LoginThrottle.FailureDelay))[^1]);
     }
 
     [Fact] public async Task ScopedPassword_SurvivesAnAccountRename()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         Accounts.Update("a1", "Office", null, null, null, null, null, null, null);
         Assert.StartsWith("a1 OK", await LoginStatus("a1", "mail+office", scoped));
         var lines = await C.Cmd("a2 LIST \"\" \"*\"");
@@ -281,7 +284,7 @@ public class ImapSessionTests : IAsyncLifetime
 
     [Fact] public async Task ScopedPassword_FailsOnceItsAccountIsDisabled()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         Accounts.SetEnabled("a1", false);
         Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", await LoginStatus("a1", "mail", scoped));
         Assert.StartsWith("a2 NO [AUTHENTICATIONFAILED]", await LoginStatus("a2", "mail+work", scoped));
@@ -289,9 +292,33 @@ public class ImapSessionTests : IAsyncLifetime
 
     [Fact] public async Task ScopedPassword_DoesNotPassToANewAccountWithTheSameName()
     {
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        // add_account_imap and config import derive the id from the name, so a re-added
+        // "Work" gets the SAME id back; only its creation time differs.
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         Accounts.Delete("a1");
-        AddAccount("a5", "Work");
+        AddAccount("a1", "Work");
+        AccountsFile.Write(d => d.Accounts.Single(a => a.Id == "a1").CreatedAt = "2026-06-01 00:00:00");
+        Assert.True(Mailboxes.IsExposed("a1"));
+        Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", await LoginStatus("a1", "mail", scoped));
+        Assert.StartsWith("a2 NO [AUTHENTICATIONFAILED]", await LoginStatus("a2", "mail+work", scoped));
+    }
+
+    [Fact] public async Task ScopedPassword_KeepsWorkingAfterDisableThenEnable()
+    {
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
+        Accounts.SetEnabled("a1", false);
+        Accounts.SetEnabled("a1", true);
+        Accounts.Update("a1", "Office", null, null, null, null, null, null, null);
+        Assert.StartsWith("a1 OK", await LoginStatus("a1", "mail+office", scoped));
+    }
+
+    [Fact] public async Task ScopedPassword_WithoutRecordedCreationTime_FailsClosed()
+    {
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
+        var file = Path.Combine(_passwordDir, AppPasswordStore.FileName);
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+        foreach (var e in json["imap_app_passwords"]!.AsArray()) e!.AsObject().Remove("account_created_at");
+        File.WriteAllText(file, json.ToJsonString());
         Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", await LoginStatus("a1", "mail", scoped));
         Assert.StartsWith("a2 NO [AUTHENTICATIONFAILED]", await LoginStatus("a2", "mail+work", scoped));
     }
@@ -299,7 +326,7 @@ public class ImapSessionTests : IAsyncLifetime
     [Fact] public async Task ScopedPassword_NeverOpensAnAccountWhoseNameDiffersOnlyByCase()
     {
         AddAccount("a3", "work");                   // listed as "work (2)" beside "Work"
-        var scoped = Passwords.Create("Phone", accountScopeId: "a1").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a1")).Secret;
         Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", await LoginStatus("a1", "mail+work (2)", scoped));
 
         Accounts.SetEnabled("a1", false);           // now "work" alone names a3
@@ -310,7 +337,7 @@ public class ImapSessionTests : IAsyncLifetime
     [Fact] public async Task ScopedPassword_ForTheSecondOfTwoCaseVariants_OpensOnlyThatOne()
     {
         AddAccount("a3", "work");
-        var scoped = Passwords.Create("Phone", accountScopeId: "a3").Secret;
+        var scoped = Passwords.Create("Phone", Scope("a3")).Secret;
         Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", await LoginStatus("a1", "mail+work", scoped));
         Assert.StartsWith("a2 OK", await LoginStatus("a2", "mail", scoped));
         var lines = await C.Cmd("a3 LIST \"\" \"*\"");

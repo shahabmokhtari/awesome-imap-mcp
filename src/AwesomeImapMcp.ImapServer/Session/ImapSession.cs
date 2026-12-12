@@ -285,8 +285,10 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
 
         if (info.AccountScopeId is { } pinned)
         {
-            // The scope is an account id: a rename keeps it, and no other account can inherit it.
-            if (!mailboxes.IsExposed(pinned)) return null;
+            // The scope is an account id plus that account's creation time: a rename keeps it, and no
+            // other account can inherit it, not even one re-created under the same (name-derived) id.
+            // A scope without a recorded creation time matches nothing.
+            if (info.AccountCreatedAt is not { } createdAt || !mailboxes.IsExposed(pinned, createdAt)) return null;
             if (accountId is not null && accountId != pinned) return null;
             accountId = pinned;
         }

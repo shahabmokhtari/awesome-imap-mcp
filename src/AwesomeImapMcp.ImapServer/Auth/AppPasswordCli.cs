@@ -23,10 +23,13 @@ public static class AppPasswordCli
     /// <summary>
     /// Returns an exit code when an <c>--imap-</c> flag was present, <c>null</c> when none was.
     /// </summary>
-    /// <param name="resolveAccountId">Maps an account name to its id, or null when no such account is exposed.</param>
-    /// <param name="accountName">Maps an account id to its current name, or null when it no longer exists.</param>
-    public static int? TryRun(string[] args, AppPasswordStore store, Func<string, string?> resolveAccountId,
-        Func<string, string?> accountName, TextWriter output)
+    /// <param name="resolveAccount">Maps an account name to its id and creation time, or null when no such account is exposed.</param>
+    /// <param name="accountName">
+    /// The current name of the account with that id and creation time, or null when it no longer
+    /// exists (deleted, or replaced by a newer account under the same id).
+    /// </param>
+    public static int? TryRun(string[] args, AppPasswordStore store, Func<string, ScopedAccount?> resolveAccount,
+        Func<ScopedAccount, string?> accountName, TextWriter output)
     {
         if (!args.Any(a => a.StartsWith(Prefix, StringComparison.Ordinal))) return null;
         if (!TryParse(args, out var flags))
@@ -44,7 +47,7 @@ public static class AppPasswordCli
 
         try
         {
-            if (flags.ContainsKey(AddFlag)) return Add(flags, store, resolveAccountId, output);
+            if (flags.ContainsKey(AddFlag)) return Add(flags, store, resolveAccount, output);
             if (flags.ContainsKey(ListFlag)) return List(store, accountName, output);
             return Revoke(flags[RevokeFlag], store, output);
         }
@@ -87,7 +90,7 @@ public static class AppPasswordCli
     }
 
     private static int Add(Dictionary<string, string?> flags, AppPasswordStore store,
-        Func<string, string?> resolveAccountId, TextWriter output)
+        Func<string, ScopedAccount?> resolveAccount, TextWriter output)
     {
         var device = flags[AddFlag]?.Trim();
         if (string.IsNullOrEmpty(device))
@@ -96,30 +99,35 @@ public static class AppPasswordCli
             return 2;
         }
 
-        string? account = null, accountId = null;
+        string? account = null;
+        ScopedAccount? scope = null;
         if (flags.TryGetValue(AccountFlag, out var accountValue))
         {
             account = accountValue?.Trim();
-            if (string.IsNullOrEmpty(account) || resolveAccountId(account) is not { } id)
+            if (string.IsNullOrEmpty(account) || resolveAccount(account) is not { } resolved)
             {
                 output.WriteLine($"No account named '{account}'. {AccountFlag} must name a configured account.");
                 return 2;
             }
-            accountId = id;
+            scope = resolved;
         }
 
         var readOnly = flags.ContainsKey(ReadOnlyFlag);
-        var created = store.Create(device, accountId, readOnly);
+        var created = store.Create(device, scope, readOnly);
         output.WriteLine($"Created app password {created.Id} for '{device}'.");
-        output.WriteLine($"Scope: {(account is null ? "all accounts" : $"{account} (account id {accountId})")}{(readOnly ? " (read-only)" : "")}");
+        output.WriteLine($"Scope: {(scope is null ? "all accounts" : $"{account} (account id {scope.Id})")}{(readOnly ? " (read-only)" : "")}");
         output.WriteLine($"Password: {created.Secret}");
         output.WriteLine("This password is shown only once.");
         return 0;
     }
 
-    private static int List(AppPasswordStore store, Func<string, string?> accountName, TextWriter output)
+    private static int List(AppPasswordStore store, Func<ScopedAccount, string?> accountName, TextWriter output)
     {
-        var entries = store.List();
+        if (!store.TryList(out var entries))
+        {
+            output.WriteLine($"Cannot read the IMAP app-password file {store.FilePath}; fix or remove it.");
+            return 1;
+        }
         if (entries.Count == 0)
         {
             output.WriteLine("No app passwords.");
@@ -129,7 +137,9 @@ public static class AppPasswordCli
         foreach (var e in entries)
         {
             var lastUsed = e.LastUsedAt is null ? "never" : $"{e.LastUsedAt} from {e.LastUsedAddress ?? "unknown"}";
-            var scope = e.AccountScopeId is not { } id ? "all accounts" : accountName(id) ?? $"missing account {id}";
+            var scope = e.AccountScopeId is not { } id ? "all accounts"
+                : (e.AccountCreatedAt is { } createdAt ? accountName(new ScopedAccount(id, createdAt)) : null)
+                  ?? $"missing account {id}";
             output.WriteLine(string.Join("  ", new[]
             {
                 e.Id,

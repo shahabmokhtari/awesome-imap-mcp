@@ -178,9 +178,12 @@ var encryptor = passphrase != null ? new CredentialEncryptor(passphrase) : Crede
         cliExit = AppPasswordCli.TryRun(args,
             new AppPasswordStore(AppPasswordStore.PathBesideAccounts(accountsPath), TimeProvider.System,
                 cliLogs.CreateLogger<AppPasswordStore>()),
-            name => imapNamespace.ResolveAccountId(name),
-            id => imapNamespace.TopLevelName(id)
-                  ?? (cliAccounts.GetById(id) is { } acct ? $"{acct.Name} (not exposed: disabled or no IMAP host)" : null),
+            name => imapNamespace.ResolveAccountId(name) is { } id && cliAccounts.GetById(id) is { } acct
+                ? new ScopedAccount(id, acct.CreatedAt)
+                : null,
+            scope => cliAccounts.GetById(scope.Id) is { } acct && acct.CreatedAt == scope.CreatedAt
+                ? imapNamespace.TopLevelName(acct.Id) ?? $"{acct.Name} (not exposed: disabled or no IMAP host)"
+                : null,
             Console.Out);
     }
     if (cliExit is { } exitCode)

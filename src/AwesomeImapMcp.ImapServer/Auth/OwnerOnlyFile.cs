@@ -8,8 +8,10 @@ internal static class OwnerOnlyFile
     /// <summary>
     /// Writes <paramref name="contents"/> to a fresh temp file in the target's directory, then renames
     /// it over <paramref name="path"/>. Readers see the old file or the new one, never a partial one.
+    /// <paramref name="beforeRename"/> sees the finished temp file (whose write time and length the
+    /// rename keeps), so a caller can record what it wrote without looking at the target afterwards.
     /// </summary>
-    public static void WriteAllTextAtomic(string path, string contents)
+    public static void WriteAllTextAtomic(string path, string contents, Action<FileInfo>? beforeRename = null)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(dir);
@@ -25,6 +27,7 @@ internal static class OwnerOnlyFile
                 writer.Flush();
                 stream.Flush(flushToDisk: true);
             }
+            beforeRename?.Invoke(new FileInfo(temp));
             File.Move(temp, path, overwrite: true);
         }
         finally
