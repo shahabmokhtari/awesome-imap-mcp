@@ -163,6 +163,16 @@ var encryptor = passphrase != null ? new CredentialEncryptor(passphrase) : Crede
         Console.Error.WriteLine($"  Imported {imported} config account(s) into accounts.json.");
 }
 
+// --- One-shot IMAP app-password flags: run and exit before any host or sync service starts ---
+// (stdout can be an MCP stdio channel in normal runs; these flags are only ever used interactively.)
+{
+    var imapNamespace = new MailboxNamespace(new AccountRepository(accountsStore), new FolderRepository(database));
+    var cliExit = AppPasswordCli.TryRun(args, new AppPasswordStore(accountsStore, TimeProvider.System),
+        name => imapNamespace.ResolveAccountId(name) is not null, Console.Out);
+    if (cliExit is { } exitCode)
+        Environment.Exit(exitCode);
+}
+
 builder.Services.AddSingleton(config);
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton(accountsStore);
