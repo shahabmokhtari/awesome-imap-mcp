@@ -1,4 +1,5 @@
 using System.Net;
+using AwesomeImapMcp.Core;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -22,27 +23,10 @@ public static class ListenAddress
     /// loopback (the default), <see cref="IPAddress.Any"/> for every interface,
     /// or the specific address requested.
     /// </summary>
-    public static IPAddress? Resolve(string? bindAddress)
-    {
-        var value = bindAddress?.Trim();
-        if (string.IsNullOrEmpty(value)
-            || value.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("loopback", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        if (value is "*" or "0.0.0.0" or "+")
-            return IPAddress.Any;
-
-        if (!IPAddress.TryParse(value.Trim('[', ']'), out var address))
-            throw new ArgumentException(
-                $"Invalid bind_address '{bindAddress}'. Use \"localhost\", \"0.0.0.0\", or an IP address.",
-                nameof(bindAddress));
-
-        return IPAddress.IsLoopback(address) ? null : address;
-    }
+    public static IPAddress? Resolve(string? bindAddress) => BindAddress.Resolve(bindAddress);
 
     /// <summary>True when the address keeps the listener off the network.</summary>
-    public static bool IsLoopbackOnly(string? bindAddress) => Resolve(bindAddress) is null;
+    public static bool IsLoopbackOnly(string? bindAddress) => BindAddress.IsLoopbackOnly(bindAddress);
 
     /// <summary>
     /// Binds <paramref name="options"/> to the configured address. Loopback uses
