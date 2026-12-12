@@ -55,9 +55,16 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
 
     private async Task RunCoreAsync(CancellationToken ct)
     {
-        // The deadline covers reading one command and handling it, and restarts for the next.
-        // It exists before the greeting so a test (or a stalled peer) cannot slip past it.
-        var deadline = new Deadline(ct, Authenticated ? SessionLimits.PostAuthTimeout : SessionLimits.PreAuthTimeout, time);
+        // Before login one absolute deadline runs from connection start to a successful login; it
+        // exists before the greeting so a stalled peer cannot slip past it. After login the deadline
+        // covers reading one command and handling it, and restarts for the next.
+        var deadline = new Deadline(ct, SessionLimits.PreAuthTimeout, time);
+        void NextCommand()
+        {
+            if (!Authenticated) return;
+            deadline.Dispose();
+            deadline = new Deadline(ct, SessionLimits.PostAuthTimeout, time);
+        }
         try
         {
             await _writer.UntaggedAsync($"OK [CAPABILITY {Capabilities}] IMAP ready", deadline.Token).ConfigureAwait(false);
@@ -71,8 +78,7 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
                     {
                         if (!CountPreAuthCommand()) { await ByeAsync("Too many commands before login").ConfigureAwait(false); return; }
                         await _writer.TaggedAsync(SafeTag(ex.Tag), "BAD", ex.Message, deadline.Token).ConfigureAwait(false);
-                        deadline.Dispose();
-                        deadline = new Deadline(ct, Timeout(), time);
+                        NextCommand();
                         continue;
                     }
 
@@ -82,8 +88,7 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
                     {
                         // The reader accepts tags that could pass for untagged output; never echo or run them.
                         await _writer.UntaggedAsync("BAD Invalid tag", deadline.Token).ConfigureAwait(false);
-                        deadline.Dispose();
-                        deadline = new Deadline(ct, Timeout(), time);
+                        NextCommand();
                         continue;
                     }
                     if (!await DispatchAsync(cmd, deadline.Token).ConfigureAwait(false)) return;
@@ -94,8 +99,7 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
                     await ByeAsync(ex.Message).ConfigureAwait(false);
                     return;
                 }
-                deadline.Dispose();
-                deadline = new Deadline(ct, Timeout(), time);
+                NextCommand();
             }
         }
         catch (OperationCanceledException) when (deadline.TimedOut && !ct.IsCancellationRequested)
@@ -107,8 +111,6 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
             deadline.Dispose();
         }
     }
-
-    private TimeSpan Timeout() => Authenticated ? SessionLimits.PostAuthTimeout : SessionLimits.PreAuthTimeout;
 
     private bool CountPreAuthCommand() => Authenticated || ++_preAuthCommands <= SessionLimits.PreAuthCommands;
 
@@ -155,25 +157,37 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
             case "NAMESPACE" when cmd.Args.Count == 0:
                 await _writer.UntaggedAsync("NAMESPACE ((\"\" \"/\")) NIL NIL", ct).ConfigureAwait(false);
                 return await Completed(cmd, "NAMESPACE", ct).ConfigureAwait(false);
-            case "LIST" or "LSUB" when cmd.Args.Count == 2 && Text(cmd.Args[0]) is { } reference && Text(cmd.Args[1]) is { } pattern:
+            case "LIST" or "LSUB" when cmd.Args.Count == 2 && Text(cmd.Args[0]) is { } rawReference && Text(cmd.Args[1]) is { } rawPattern:
+            {
+                var reference = ModifiedUtf7.Decode(rawReference);
+                var pattern = ModifiedUtf7.Decode(rawPattern);
+                if (TooLong(reference) || TooLong(pattern)) return await Reply(cmd, "BAD", "Argument too long", ct).ConfigureAwait(false);
                 // Every mailbox is subscribed, so LSUB answers exactly what LIST does.
-                foreach (var e in mailboxes.List(_scope!, ModifiedUtf7.Decode(reference), ModifiedUtf7.Decode(pattern)))
+                foreach (var e in mailboxes.List(_scope!, reference, pattern))
                 {
                     await _writer.UntaggedAsync(
                         $"{cmd.Name} ({string.Join(' ', e.Attributes)}) \"{MailboxNamespace.Delimiter}\" {ImapString.Quote(ModifiedUtf7.Encode(e.Name))}",
                         ct).ConfigureAwait(false);
                 }
                 return await Completed(cmd, cmd.Name, ct).ConfigureAwait(false);
-            case "SUBSCRIBE" when cmd.Args.Count == 1 && Text(cmd.Args[0]) is { } name:
-                return mailboxes.Resolve(_scope!, ModifiedUtf7.Decode(name)) is null
+            }
+            case "SUBSCRIBE" when cmd.Args.Count == 1 && Text(cmd.Args[0]) is { } rawName:
+            {
+                var name = ModifiedUtf7.Decode(rawName);
+                if (TooLong(name)) return await Reply(cmd, "BAD", "Argument too long", ct).ConfigureAwait(false);
+                return mailboxes.Resolve(_scope!, name) is null
                     ? await Reply(cmd, "NO", "[NONEXISTENT] No such mailbox", ct).ConfigureAwait(false)
                     : await Completed(cmd, "SUBSCRIBE", ct).ConfigureAwait(false);
-            case "UNSUBSCRIBE" when cmd.Args.Count == 1 && Text(cmd.Args[0]) is not null:
+            }
+            case "UNSUBSCRIBE" when cmd.Args.Count == 1 && Text(cmd.Args[0]) is { } rawName:
+                if (TooLong(ModifiedUtf7.Decode(rawName))) return await Reply(cmd, "BAD", "Argument too long", ct).ConfigureAwait(false);
                 return await Reply(cmd, "NO", "[CANNOT] Subscriptions are fixed", ct).ConfigureAwait(false);
             default:
                 return await Reply(cmd, "BAD", "Invalid arguments", ct).ConfigureAwait(false);
         }
     }
+
+    private static bool TooLong(string decoded) => decoded.Length > SessionLimits.MaxMailboxArgumentChars;
 
     private async Task<bool> AuthenticateAsync(ImapCommand cmd, CancellationToken ct)
     {
@@ -215,9 +229,10 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
     /// <summary>Handles the outcome of LOGIN / AUTHENTICATE. Null credentials count as a failed login.</summary>
     private async Task<bool> LoginAsync(ImapCommand cmd, string? user, string? password, string verb, CancellationToken ct)
     {
-        if (throttle.IsLockedOut(remote))
+        if (throttle.IsLockedOut(remote, out var firstRefusal))
         {
-            logger.LogWarning("IMAP login from {Remote} refused: address locked out", remote);
+            if (firstRefusal)
+                logger.LogWarning("IMAP login from {Remote} refused: address locked out (logged once per lockout)", remote);
             await Reply(cmd, "NO", "[UNAVAILABLE] Too many failed logins", ct).ConfigureAwait(false);
             await ByeAsync("Too many failed logins").ConfigureAwait(false);
             return false;
@@ -233,7 +248,16 @@ public sealed class ImapSession(Stream stream, IPAddress remote, ImapServerConfi
         }
 
         throttle.RecordSuccess(remote);
-        passwords.RecordUse(ok.PasswordId, remote.ToString());
+        try
+        {
+            passwords.RecordUse(ok.PasswordId, remote.ToString());
+        }
+        catch (Exception ex)
+        {
+            // Bookkeeping only: the login itself succeeded. Only the password id is logged.
+            logger.LogWarning("Could not record the last use of IMAP app password {PasswordId} ({Error})",
+                ok.PasswordId, ex.GetType().Name);
+        }
         _scope = ok.Scope;
         _reader.MaxLineBytes = SessionLimits.PostAuthLineBytes;
         _reader.MaxLiteralBytes = SessionLimits.PostAuthLiteralBytes;

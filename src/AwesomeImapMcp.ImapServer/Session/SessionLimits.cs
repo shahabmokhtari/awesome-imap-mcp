@@ -12,6 +12,9 @@ public static class SessionLimits
     public static readonly TimeSpan PostAuthTimeout = TimeSpan.FromMinutes(30);
     public const int MaxSessionsPerAddress = 8;
 
+    /// <summary>Longest decoded mailbox name, reference or pattern accepted; longer gets BAD.</summary>
+    public const int MaxMailboxArgumentChars = 1024;
+
     /// <summary>Connections allowed to sit in the TLS handshake at once, across all addresses.</summary>
     public const int MaxPendingHandshakes = 64;
 }

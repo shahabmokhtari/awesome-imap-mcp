@@ -24,6 +24,7 @@ public class ImapSessionTests : IAsyncLifetime
     private AppPasswordStore Passwords { get; }
     private LoginThrottle Throttle { get; }
     private AccountRepository Accounts { get; }
+    private MailboxNamespace Mailboxes { get; }
     private CapturingLogger Logger { get; } = new();
     private ImapTestClient C { get; }
     private Task SessionTask { get; set; } = Task.CompletedTask;
@@ -52,8 +53,8 @@ public class ImapSessionTests : IAsyncLifetime
         Secret = Passwords.Create("Laptop").Secret;
         (_serverEnd, _clientEnd) = DuplexStream.CreatePair();
         C = new ImapTestClient(_clientEnd, Time);
-        _session = new ImapSession(_serverEnd, Remote, Config, Passwords, Throttle,
-            new MailboxNamespace(accounts, folders), Time, Logger);
+        Mailboxes = new MailboxNamespace(accounts, folders);
+        _session = new ImapSession(_serverEnd, Remote, Config, Passwords, Throttle, Mailboxes, Time, Logger);
     }
 
     public async Task InitializeAsync()
@@ -82,6 +83,21 @@ public class ImapSessionTests : IAsyncLifetime
         (await C.Cmd($"{tag} LOGIN {ImapStringQuote(user)} {secret}", advance: LoginThrottle.FailureDelay))[^1];
 
     private static string ImapStringQuote(string s) => "\"" + s + "\"";
+
+    /// <summary>A second session sharing this fixture's stores, from another client address.</summary>
+    private async Task<ImapTestClient> StartSessionFrom(IPAddress remote)
+    {
+        var (server, client) = DuplexStream.CreatePair();
+        var session = new ImapSession(server, remote, Config, Passwords, Throttle, Mailboxes, Time, Logger);
+        _ = Task.Run(async () =>
+        {
+            try { await session.RunAsync(_stop.Token); }
+            finally { server.CompleteWriting(); }
+        });
+        var c = new ImapTestClient(client, Time);
+        Assert.StartsWith("* OK", await c.ReadLineAsync());
+        return c;
+    }
 
     [Fact] public void Greeting_AdvertisesExactCapabilities() =>
         Assert.Equal($"* OK [CAPABILITY {ImapSession.Capabilities}] IMAP ready", _greeting);
@@ -347,6 +363,52 @@ public class ImapSessionTests : IAsyncLifetime
         Assert.Equal("a1 NO [UNAVAILABLE] Too many failed logins", lines[^1]);
         Assert.StartsWith("* BYE", await C.ReadLineAsync());
         Assert.True(await C.IsClosedAsync());
+        Assert.Single(Logger.Messages, m => m.Contains("locked out"));
+    }
+
+    [Fact] public async Task LockedOutAddress_IsLoggedOncePerLockout_NotPerAttempt()
+    {
+        for (var i = 0; i < 5; i++) Throttle.RecordFailure(Remote);
+        Assert.True(Throttle.IsLockedOut(Remote, out var first) && first);   // an earlier session already reported it
+        Assert.Equal("a1 NO [UNAVAILABLE] Too many failed logins", (await C.Cmd("a1 LOGIN mail " + Secret))[^1]);
+        Assert.DoesNotContain(Logger.Messages, m => m.Contains("locked out"));
+    }
+
+    [Fact] public async Task Loopback_FailedLoginsAreStillDelayed_ButNeverLockOut()
+    {
+        var c = await StartSessionFrom(IPAddress.Loopback);
+        var pending = c.Cmd("a1 LOGIN mail wrong-wrong");
+        await Task.Delay(50);
+        Assert.False(pending.IsCompleted);
+        Time.Advance(LoginThrottle.FailureDelay);
+        Assert.StartsWith("a1 NO [AUTHENTICATIONFAILED]", (await pending)[^1]);
+
+        for (var i = 0; i < 6; i++)
+            Assert.StartsWith($"b{i} NO [AUTHENTICATIONFAILED]",
+                (await c.Cmd($"b{i} LOGIN mail wrong-wrong", advance: LoginThrottle.FailureDelay))[^1]);
+        Assert.False(Throttle.IsLockedOut(IPAddress.Loopback));
+        Assert.StartsWith("z1 OK", (await c.Cmd($"z1 LOGIN mail {Secret}"))[^1]);
+    }
+
+    [Fact] public async Task RecordUseFailure_DoesNotFailTheLogin()
+    {
+        if (OperatingSystem.IsWindows()) return;   // relies on POSIX directory permissions
+        var id = Passwords.List().Single().Id;
+        var mode = File.GetUnixFileMode(_passwordDir);
+        File.SetUnixFileMode(_passwordDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);   // reads work, writes fail
+        try
+        {
+            Assert.Equal([$"a1 OK [CAPABILITY {ImapSession.Capabilities}] LOGIN completed"], await C.Cmd($"a1 LOGIN mail {Secret}"));
+            Assert.Equal("a2 OK NOOP completed", (await C.Cmd("a2 NOOP"))[^1]);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_passwordDir, mode);
+        }
+        Assert.Null(Passwords.List().Single().LastUsedAt);
+        Assert.Contains(Logger.Messages, m => m.Contains(id) && m.Contains("last use"));
+        Assert.DoesNotContain(Logger.Messages, m => m.Contains(Secret));
+        Assert.Empty(Logger.Errors);
     }
 
     [Fact] public async Task LockedOut_WithCorrectSecret_StillRefused()
@@ -415,13 +477,38 @@ public class ImapSessionTests : IAsyncLifetime
         Assert.True(await C.IsClosedAsync());
     }
 
-    [Fact] public async Task IdleTimeout_RestartsOnEachCommand()
+    [Fact] public async Task PreAuthDeadline_IsAbsolute_CommandsDoNotRestartIt()
     {
         await C.Cmd("a1 NOOP");
-        Time.Advance(SessionLimits.PreAuthTimeout - TimeSpan.FromSeconds(1));
+        Time.Advance(SessionLimits.PreAuthTimeout - TimeSpan.FromSeconds(2));
         Assert.Equal("a2 OK NOOP completed", (await C.Cmd("a2 NOOP"))[^1]);
-        Time.Advance(SessionLimits.PreAuthTimeout - TimeSpan.FromSeconds(1));
+        Time.Advance(TimeSpan.FromSeconds(3));
+        Assert.StartsWith("* BYE", await C.ReadLineAsync());
+        Assert.True(await C.IsClosedAsync());
+    }
+
+    [Fact] public async Task PostAuthIdleTimeout_RestartsOnEachCommand()
+    {
+        await C.Login("mail", Secret);
+        Time.Advance(SessionLimits.PostAuthTimeout - TimeSpan.FromSeconds(1));
+        Assert.Equal("a2 OK NOOP completed", (await C.Cmd("a2 NOOP"))[^1]);
+        Time.Advance(SessionLimits.PostAuthTimeout - TimeSpan.FromSeconds(1));
         Assert.Equal("a3 OK NOOP completed", (await C.Cmd("a3 NOOP"))[^1]);
+    }
+
+    [Theory]
+    [InlineData("LIST \"\" \"{0}\"")]
+    [InlineData("LIST \"{0}\" \"*\"")]
+    [InlineData("LSUB \"\" \"{0}\"")]
+    [InlineData("LSUB \"{0}\" \"%\"")]
+    [InlineData("SUBSCRIBE \"{0}\"")]
+    [InlineData("UNSUBSCRIBE \"{0}\"")]
+    public async Task MailboxArgumentOver1024Chars_IsBad(string command)
+    {
+        await C.Login("mail", Secret);
+        Assert.Equal(["a2 BAD Argument too long"], await C.Cmd("a2 " + string.Format(command, new string('x', 1025))));
+        // Exactly 1024 is handled normally (OK, or NO for a mailbox that does not exist).
+        Assert.Matches("^a3 (OK|NO) ", (await C.Cmd("a3 " + string.Format(command, new string('x', 1024))))[^1]);
     }
 
     [Fact] public async Task PostAuth_UsesTheLongerTimeout()
