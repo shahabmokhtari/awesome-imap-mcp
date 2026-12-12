@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
@@ -13,6 +14,9 @@ using AwesomeImapMcp.Core.Providers;
 using AwesomeImapMcp.Core.Repositories;
 using AwesomeImapMcp.ImapClient;
 using AwesomeImapMcp.ImapClient.Repositories;
+using AwesomeImapMcp.ImapServer.Auth;
+using AwesomeImapMcp.ImapServer.Hosting;
+using AwesomeImapMcp.ImapServer.Mailboxes;
 using AwesomeImapMcp.Dashboard;
 using AwesomeImapMcp.Llm;
 using AwesomeImapMcp.Llm.Acp;
@@ -303,6 +307,16 @@ if (transport is "stdio" or "both")
 builder.Services.AddSingleton<AwesomeImapMcp.McpServer.HttpMcpTransportHost>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AwesomeImapMcp.McpServer.HttpMcpTransportHost>());
 
+// IMAP server front-end (implicit TLS). Registered always; the host does nothing unless
+// imap_server.enabled is true, and listens only while this instance is the leader.
+builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<AppPasswordStore>();
+builder.Services.AddSingleton<LoginThrottle>();
+builder.Services.AddSingleton<MailboxNamespace>();
+builder.Services.AddSingleton(sp => new CertificateProvider(config.ImapServer, sp.GetRequiredService<ILogger<CertificateProvider>>()));
+builder.Services.AddSingleton<ImapServerHost>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ImapServerHost>());
+
 var host = builder.Build();
 
 // Wire dashboard active status to coordinator
@@ -428,6 +442,8 @@ static void PrintStartupBanner(AppConfig config, string configPath,
         w.WriteLine($"    HTTP+SSE:  http://localhost:{config.Server.HttpPort}/sse");
     if (transport is "stdio")
         w.WriteLine("    HTTP+SSE:  disabled");
+    if (config.ImapServer.Enabled)
+        w.WriteLine($"  IMAP server: imaps://{config.ImapServer.BindAddress}:{config.ImapServer.Port}");
     w.WriteLine();
 
     // Dashboard info
