@@ -28,10 +28,8 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     private static readonly byte[] TooManyConnections = Encoding.ASCII.GetBytes("* BYE Too many connections\r\n");
 
     private readonly object _countGate = new();
-    private readonly Dictionary<IPAddress, int> _perAddress = [];
     private readonly HashSet<Task> _clientTasks = [];
-    private int _activeSessions;
-    private int _pendingHandshakes;
+    private readonly ConnectionAdmission _admission = new();
     private int _boundPort;
 
     private CancellationTokenSource? _listenerCts;
@@ -39,6 +37,7 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     private int _bindFailures;
     private DateTimeOffset _retryNotBefore;
     private bool _refusalLogged;
+    private bool _accessDeniedLogged;
 
     /// <summary>How often leadership is checked. Settable so tests can run fast.</summary>
     public TimeSpan LeaderPollInterval { get; set; } = TimeSpan.FromSeconds(5);
@@ -47,7 +46,7 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     public int? BoundPort => Volatile.Read(ref _boundPort) is var p and not 0 ? p : null;
 
     /// <summary>Established sessions: past the TLS handshake and holding a session slot.</summary>
-    public int ActiveSessions => Volatile.Read(ref _activeSessions);
+    public int ActiveSessions => _admission.ActiveSessions;
 
     /// <summary>Connections the host is currently tracking, in any state (handshaking or in session).</summary>
     public int TrackedConnections { get { lock (_countGate) return _clientTasks.Count; } }
@@ -59,6 +58,10 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     {
         if (!config.ImapServer.Enabled)
             return;
+
+        if (string.IsNullOrWhiteSpace(config.ImapServer.CertPath) != string.IsNullOrWhiteSpace(config.ImapServer.KeyPath))
+            logger.LogWarning("IMAP server: only one of imap_server.cert_path and key_path is set; both are needed, " +
+                              "so the configured certificate is ignored");
 
         try
         {
@@ -165,6 +168,7 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
 
         _bindFailures = 0;
         _refusalLogged = false;
+        _accessDeniedLogged = false;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         _listenerCts = cts;
         _listeners = listeners.Select(l => (l, Task.Run(() => AcceptLoopAsync(l, cts.Token)))).ToList();
@@ -181,10 +185,19 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
         logger.LogError("{Message}", message);
     }
 
-    private void RecordBindFailure(Exception ex, string what)
+    internal void RecordBindFailure(Exception ex, string what)
     {
         _bindFailures++;
-        if (_bindFailures == 1)
+        if (ex is SocketException { SocketErrorCode: SocketError.AccessDenied } && !_accessDeniedLogged)
+        {
+            // Retrying cannot help; say what to change, once per run of failed attempts.
+            _accessDeniedLogged = true;
+            logger.LogError(ex,
+                "IMAP server: {What}: permission denied. Ports below 1024 need elevated privileges; set " +
+                "imap_server.port to a port above 1024 (e.g. 1993) or run with the privilege to bind it. Will keep retrying",
+                what);
+        }
+        else if (_bindFailures == 1)
             logger.LogWarning(ex, "IMAP server: {What} — will keep retrying with backoff", what);
         else
             logger.LogDebug(ex, "IMAP server: {What} (retry #{Count})", what, _bindFailures);
@@ -268,7 +281,7 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
         {
             address = (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
             if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            if (!TryTrack(address))
+            if (!_admission.TryBeginHandshake(address, MaxPendingHandshakes))
                 return;   // per-address or pending-handshake cap: close without TLS
             tracked = true;
             handshaking = true;
@@ -278,16 +291,11 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
             using (var handshakeTimer = new CancellationTokenSource(HandshakeTimeout, time))
             using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct, handshakeTimer.Token))
             {
-                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-                {
-                    ServerCertificate = certs.GetCurrent(),
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    ClientCertificateRequired = false,
-                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                }, handshake.Token).ConfigureAwait(false);
+                await ssl.AuthenticateAsServerAsync(ServerAuthenticationOptions(), handshake.Token).ConfigureAwait(false);
             }
 
-            hasSlot = TryTakeSessionSlot(ref handshaking);
+            handshaking = false;
+            hasSlot = _admission.TryEnterSession(config.ImapServer.MaxSessions);
             if (!hasSlot)
             {
                 using var writeTimer = new CancellationTokenSource(ByeWriteTimeout, time);
@@ -311,54 +319,24 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
         }
         finally
         {
-            Release(address, tracked, handshaking, hasSlot);
-            if (ssl is not null) await ssl.DisposeAsync().ConfigureAwait(false);
-            client.Dispose();
-        }
-    }
-
-    /// <summary>
-    /// Counts a new connection against its address (any state) and the pending-handshake total.
-    /// False when either cap is reached; nothing is counted then.
-    /// </summary>
-    private bool TryTrack(IPAddress address)
-    {
-        lock (_countGate)
-        {
-            _perAddress.TryGetValue(address, out var forAddress);
-            if (forAddress >= SessionLimits.MaxSessionsPerAddress || _pendingHandshakes >= MaxPendingHandshakes)
-                return false;
-            _perAddress[address] = forAddress + 1;
-            _pendingHandshakes++;
-            return true;
-        }
-    }
-
-    /// <summary>Ends the handshake stage and takes a total session slot if one is free.</summary>
-    private bool TryTakeSessionSlot(ref bool handshaking)
-    {
-        lock (_countGate)
-        {
-            _pendingHandshakes--;
-            handshaking = false;
-            if (_activeSessions >= config.ImapServer.MaxSessions)
-                return false;
-            Interlocked.Increment(ref _activeSessions);
-            return true;
-        }
-    }
-
-    private void Release(IPAddress? address, bool tracked, bool handshaking, bool hasSlot)
-    {
-        if (!tracked) return;
-        lock (_countGate)
-        {
-            if (address is not null && _perAddress.TryGetValue(address, out var n))
+            if (tracked) _admission.Release(address!, handshaking, hasSlot);
+            try
             {
-                if (n <= 1) _perAddress.Remove(address); else _perAddress[address] = n - 1;
+                if (ssl is not null) await ssl.DisposeAsync().ConfigureAwait(false);
             }
-            if (handshaking) _pendingHandshakes--;
-            if (hasSlot) Interlocked.Decrement(ref _activeSessions);
+            finally
+            {
+                client.Dispose();
+            }
         }
     }
+
+    /// <summary>The TLS settings every handshake uses: TLS 1.2 or 1.3 only, no client certificate.</summary>
+    internal SslServerAuthenticationOptions ServerAuthenticationOptions() => new()
+    {
+        ServerCertificate = certs.GetCurrent(),
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        ClientCertificateRequired = false,
+        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+    };
 }

@@ -149,14 +149,19 @@ public class ImapServerHostTests : IAsyncLifetime
         Assert.DoesNotContain("OK", Encoding.ASCII.GetString(buf, 0, n));
     }
 
-    [Fact] public async Task Tls11Client_IsRefused()
+    [Fact] public void ServerTls_EnablesOnlyTls12And13()
     {
-        await StartAsync();
-        using var tcp = new TcpClient(); await tcp.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value);
-        using var ssl = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
-#pragma warning disable SYSLIB0039 // deliberately offering an obsolete protocol
-        await Assert.ThrowsAnyAsync<Exception>(() => ssl.AuthenticateAsClientAsync("localhost", null, System.Security.Authentication.SslProtocols.Tls11, false));
+        // Asserted on the server's own settings: whether a client can still offer TLS 1.1 depends on
+        // its OS, so a refused client handshake alone would not prove the server refused it.
+        var options = Host.ServerAuthenticationOptions();
+#pragma warning disable SYSLIB0039 // naming the obsolete protocols to assert they are off
+        Assert.Equal(System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13,
+            options.EnabledSslProtocols);
+        Assert.False(options.EnabledSslProtocols.HasFlag(System.Security.Authentication.SslProtocols.Tls11));
+        Assert.False(options.EnabledSslProtocols.HasFlag(System.Security.Authentication.SslProtocols.Tls));
 #pragma warning restore SYSLIB0039
+        Assert.False(options.ClientCertificateRequired);
+        Assert.NotNull(options.ServerCertificate);
     }
 
     [Fact] public async Task NotLeader_DoesNotListen_ThenListensAfterPromotion_ThenStopsAfterDemotion()
@@ -180,7 +185,8 @@ public class ImapServerHostTests : IAsyncLifetime
     {
         Config.ImapServer.MaxSessions = 1; await StartAsync();
         var first = await ConnectAsync();
-        await Assert.ThrowsAnyAsync<Exception>(ConnectAsync);       // gets BYE instead of a greeting
+        await WaitUntil(() => Host.ActiveSessions == 1);
+        Assert.Equal("* BYE Too many connections", await ReadFirstLineOverTlsAsync());   // instead of a greeting
         first.Dispose(); await WaitUntil(() => Host.ActiveSessions == 0);
         using var again = await ConnectAsync();
     }
@@ -229,6 +235,18 @@ public class ImapServerHostTests : IAsyncLifetime
         catch (SocketException) { return false; }
     }
 
+    /// <summary>Completes a TLS handshake on a raw socket and returns the first line the server sends.</summary>
+    private async Task<string?> ReadFirstLineOverTlsAsync()
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, Host.BoundPort!.Value);
+        using var ssl = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "localhost" }, cts.Token);
+        using var reader = new StreamReader(ssl, Encoding.ASCII);
+        return await reader.ReadLineAsync(cts.Token);
+    }
+
     private async Task<bool> TlsHandshakeSucceedsAsync()
     {
         using var tcp = new TcpClient();
@@ -253,19 +271,62 @@ public class ImapServerHostTests : IAsyncLifetime
         Assert.Equal(0, Host.ActiveSessions);
     }
 
-    [Fact] public async Task PerAddressCap_ClosesNinthConnectionWithoutTls_AndFreesOnDisconnect()
+    // The per-address cap itself is covered by ConnectionAdmissionTests with non-loopback addresses.
+    [Fact] public async Task Loopback_IsExemptFromThePerAddressCap()
     {
         Config.ImapServer.MaxSessions = 100; await StartAsync();
         var clients = new List<MailImapClient>();
-        for (var i = 0; i < SessionLimits.MaxSessionsPerAddress; i++) clients.Add(await ConnectAsync());
-        await WaitUntil(() => Host.ActiveSessions == SessionLimits.MaxSessionsPerAddress);
+        try
+        {
+            var count = SessionLimits.MaxSessionsPerAddress + 4;
+            for (var i = 0; i < count; i++)
+            {
+                var c = await ConnectAsync();
+                clients.Add(c);
+                await c.AuthenticateAsync("mail", Secret);
+            }
+            await WaitUntil(() => Host.ActiveSessions == count);
+            Assert.True(await TlsHandshakeSucceedsAsync());
+        }
+        finally
+        {
+            foreach (var c in clients) c.Dispose();
+        }
+    }
 
-        Assert.False(await TlsHandshakeSucceedsAsync());
+    [Fact] public void AccessDenied_LogsAnErrorWithTheFix_OncePerRunOfFailures()
+    {
+        var denied = new SocketException((int)SocketError.AccessDenied);
+        Host.RecordBindFailure(denied, "cannot bind port 993");
+        Host.RecordBindFailure(denied, "cannot bind port 993");
+        var error = Assert.Single(Logger.Errors);
+        Assert.Contains("Ports below 1024 need elevated privileges", error);
+        Assert.Contains("imap_server.port", error);
+        Assert.Contains("1993", error);
+    }
 
-        clients[0].Dispose();
-        await WaitUntil(() => Host.ActiveSessions == SessionLimits.MaxSessionsPerAddress - 1);
-        Assert.True(await TlsHandshakeSucceedsAsync());
-        foreach (var c in clients.Skip(1)) c.Dispose();
+    [Fact] public void OtherBindFailures_AreNotReportedAsErrors()
+    {
+        Host.RecordBindFailure(new SocketException((int)SocketError.AddressAlreadyInUse), "cannot bind port 993");
+        Assert.Empty(Logger.Errors);
+        Assert.Contains(Logger.Messages, m => m.Contains("will keep retrying"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyOneCertificatePath_LogsAWarning(bool certOnly)
+    {
+        if (certOnly) Config.ImapServer.CertPath = Path.Combine(_dataDir, "server.crt");
+        else Config.ImapServer.KeyPath = Path.Combine(_dataDir, "server.key");
+        await StartAsync();
+        Assert.Contains(Logger.Messages, m => m.Contains("only one of imap_server.cert_path and key_path is set"));
+    }
+
+    [Fact] public async Task BothOrNeitherCertificatePath_LogsNoPathWarning()
+    {
+        await StartAsync();
+        Assert.DoesNotContain(Logger.Messages, m => m.Contains("only one of imap_server.cert_path"));
     }
 
     [Fact] public async Task IdlePreHandshakeSocket_DoesNotConsumeSessionSlot()

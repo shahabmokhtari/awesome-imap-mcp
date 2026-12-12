@@ -55,13 +55,46 @@ public class LoginThrottleTests
         Assert.False(th.IsLockedOut(A)); // oldest entry evicted
     }
 
-    [Fact] public void ConcurrentUse_IsSafe()
+    [Fact] public void ConcurrentFailures_AreAllCounted()
     {
         var th = new LoginThrottle(_t);
+        // 400 addresses, each failing exactly 5 times from many threads at once: a lost update leaves one unlocked.
         Parallel.For(0, 2000, i =>
         {
-            var ip = new IPAddress([10, 0, (byte)(i >> 8), (byte)i]);
-            th.RecordFailure(ip); th.IsLockedOut(ip); if (i % 3 == 0) th.RecordSuccess(ip);
+            var ip = new IPAddress([10, 0, (byte)(i % 400 >> 8), (byte)(i % 400)]);
+            th.RecordFailure(ip); th.IsLockedOut(ip);
+            th.RecordSuccess(new IPAddress([10, 1, 0, (byte)i]));   // unrelated addresses churn the table too
         });
+        for (var a = 0; a < 400; a++)
+            Assert.True(th.IsLockedOut(new IPAddress([10, 0, (byte)(a >> 8), (byte)a])), $"10.0.x.{a} not locked");
+        Assert.False(th.IsLockedOut(IPAddress.Parse("10.2.0.1")));
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("127.0.0.2")]
+    [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.1")]
+    public void Loopback_IsNeverLockedOut(string address)
+    {
+        var th = new LoginThrottle(_t);
+        var ip = IPAddress.Parse(address);
+        for (var i = 0; i < 20; i++) th.RecordFailure(ip);
+        Assert.False(th.IsLockedOut(ip));
+        Assert.False(th.IsLockedOut(ip, out _));
+    }
+
+    [Fact] public void LockoutRefusal_IsReportedOncePerLockoutPeriod()
+    {
+        var th = new LoginThrottle(_t);
+        for (var i = 0; i < 5; i++) th.RecordFailure(A);
+        Assert.True(th.IsLockedOut(A, out var first)); Assert.True(first);
+        Assert.True(th.IsLockedOut(A, out var second)); Assert.False(second);
+        Assert.True(th.IsLockedOut(A)); Assert.True(th.IsLockedOut(A, out var third)); Assert.False(third);
+
+        _t.Advance(TimeSpan.FromMinutes(16));
+        Assert.False(th.IsLockedOut(A, out var none)); Assert.False(none);
+        for (var i = 0; i < 5; i++) th.RecordFailure(A);
+        Assert.True(th.IsLockedOut(A, out var again)); Assert.True(again);   // a new lockout is reported anew
     }
 }
