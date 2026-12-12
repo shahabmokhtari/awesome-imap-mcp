@@ -338,7 +338,8 @@ builder.Services.AddSingleton(sp => new AppPasswordStore(AppPasswordStore.PathBe
     sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<AppPasswordStore>>()));
 builder.Services.AddSingleton<LoginThrottle>();
 builder.Services.AddSingleton<MailboxNamespace>();
-builder.Services.AddSingleton(sp => new CertificateProvider(config.ImapServer, sp.GetRequiredService<ILogger<CertificateProvider>>()));
+builder.Services.AddSingleton(sp => new CertificateProvider(config.ImapServer, sp.GetRequiredService<ILogger<CertificateProvider>>(),
+    Path.GetDirectoryName(Path.GetFullPath(accountsPath))));
 builder.Services.AddSingleton<ImapServerHost>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ImapServerHost>());
 
@@ -467,8 +468,8 @@ static void PrintStartupBanner(AppConfig config, string configPath,
         w.WriteLine($"    HTTP+SSE:  http://localhost:{config.Server.HttpPort}/sse");
     if (transport is "stdio")
         w.WriteLine("    HTTP+SSE:  disabled");
-    if (config.ImapServer.Enabled)
-        w.WriteLine($"  IMAP server: imaps://{config.ImapServer.BindAddress}:{config.ImapServer.Port}");
+    if (ImapServerHost.StartupSummary(config.ImapServer) is { } imapLine)
+        w.WriteLine($"  {imapLine}");
     w.WriteLine();
 
     // Dashboard info

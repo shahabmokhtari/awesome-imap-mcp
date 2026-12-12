@@ -54,6 +54,23 @@ public sealed class ImapServerHost(AppConfig config, IInstanceCoordinator coordi
     /// <summary>Most connections allowed in the TLS handshake at once; further ones are closed without TLS.</summary>
     public int MaxPendingHandshakes { get; set; } = SessionLimits.MaxPendingHandshakes;
 
+    /// <summary>
+    /// The startup-banner line for the IMAP server, or null when it is disabled. Never shows an
+    /// <c>imaps://</c> address the host would refuse to serve.
+    /// </summary>
+    public static string? StartupSummary(ImapServerConfig cfg)
+    {
+        if (!cfg.Enabled) return null;
+        bool loopbackOnly;
+        try { loopbackOnly = BindAddress.IsLoopbackOnly(cfg.BindAddress); }
+        catch (ArgumentException) { return "IMAP server: not started (invalid bind_address)"; }
+
+        var hasCertificate = !string.IsNullOrWhiteSpace(cfg.CertPath) && !string.IsNullOrWhiteSpace(cfg.KeyPath);
+        return !loopbackOnly && !hasCertificate
+            ? "IMAP server: not started (cert_path/key_path required for a non-loopback bind)"
+            : $"IMAP server: imaps://{cfg.BindAddress}:{cfg.Port} (leader instance only)";
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!config.ImapServer.Enabled)
