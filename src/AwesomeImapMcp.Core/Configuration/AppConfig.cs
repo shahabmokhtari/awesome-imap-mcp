@@ -38,6 +38,9 @@ public class AppConfig
 
     [JsonPropertyName("labels")]
     public LabelsConfig Labels { get; set; } = new();
+
+    [JsonPropertyName("imap_server")]
+    public ImapServerConfig ImapServer { get; set; } = new();
 }
 
 /// <summary>MCP server transport and dashboard settings.</summary>
@@ -420,4 +423,71 @@ public class LabelDefinition
 
     [JsonPropertyName("category")]
     public string Category { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Optional IMAP server front-end that exposes the cached mailboxes to ordinary
+/// mail clients. Off by default; implicit TLS only.
+/// </summary>
+public class ImapServerConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("port")]
+    public int Port { get; set; } = 993;
+
+    [JsonPropertyName("bind_address")]
+    public string BindAddress { get; set; } = "localhost";
+
+    [JsonPropertyName("cert_path")]
+    public string? CertPath { get; set; }
+
+    [JsonPropertyName("key_path")]
+    public string? KeyPath { get; set; }
+
+    [JsonPropertyName("username")]
+    public string Username { get; set; } = "mail";
+
+    [JsonPropertyName("unified_login")]
+    public bool UnifiedLogin { get; set; } = true;
+
+    [JsonPropertyName("raw_cache_max_mb")]
+    public int RawCacheMaxMb { get; set; } = 1024;
+
+    [JsonPropertyName("upstream_connections_max")]
+    public int UpstreamConnectionsMax { get; set; } = 2;
+
+    /// <summary>Seconds between polls of the hot folder.</summary>
+    [JsonPropertyName("hot_poll_interval")]
+    public int HotPollInterval { get; set; } = 60;
+
+    [JsonPropertyName("max_sessions")]
+    public int MaxSessions { get; set; } = 32;
+
+    [JsonPropertyName("virtual_folders")]
+    public ImapVirtualFoldersConfig VirtualFolders { get; set; } = new();
+}
+
+/// <summary>Which virtual folders the IMAP server presents besides real folders.</summary>
+public class ImapVirtualFoldersConfig
+{
+    [JsonPropertyName("labels")]
+    public bool Labels { get; set; } = true;
+
+    [JsonPropertyName("builtin_views")]
+    public bool BuiltinViews { get; set; } = true;
+
+    [JsonPropertyName("saved_searches")]
+    public List<ImapSavedSearchConfig> SavedSearches { get; set; } = [];
+}
+
+/// <summary>A named search exposed as a virtual IMAP folder.</summary>
+public class ImapSavedSearchConfig
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("query")]
+    public string Query { get; set; } = string.Empty;
 }

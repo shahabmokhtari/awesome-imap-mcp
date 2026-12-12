@@ -397,6 +397,9 @@ The HTTP transport listens on loopback (`127.0.0.1` and `::1`) only, so other ma
 | `--transport <mode>` | Override transport mode: `stdio`, `http`, or `both` |
 | `--dashboard` | Enable the web dashboard |
 | `--dashboard-auto-open` | Enable dashboard and auto-open it in the browser on first launch |
+| `--imap-add-password <device>` | Create an IMAP app password, optionally with `--imap-account <name>` and `--imap-read-only`; prints it once and exits |
+| `--imap-list-passwords` | List IMAP app passwords (never their secrets) and exit |
+| `--imap-revoke-password <id>` | Revoke an IMAP app password and exit |
 
 CLI arguments take precedence over values in the config file. You can also set the config path via the `AIMAP_CONFIG_PATH` environment variable.
 
@@ -497,6 +500,35 @@ CLI arguments take precedence over values in the config file. You can also set t
 | `confirm_send` | Confirm a pending send operation for immediate execution |
 | `cancel_operation` | Cancel a pending or confirmed operation before it executes |
 | `list_pending` | List all pending and confirmed operations, optionally filtered by account |
+
+---
+
+## IMAP server (preview)
+
+The server can also act as an IMAP server, so a regular mail app can log in to your cached mailboxes. This release supports TLS login and folder listing only: mail apps will show your folders but no messages yet (message access arrives in later releases), and nothing can be sent through this endpoint.
+
+It is off by default. To enable it, set `imap_server.enabled` to `true` in `config.json` (see `config.example.json` for every option), then create an app password:
+
+```bash
+awesome-imap-mcp --imap-add-password "Laptop"                     # all accounts
+awesome-imap-mcp --imap-add-password "Phone" --imap-account Work  # one account, optionally with --imap-read-only
+awesome-imap-mcp --imap-list-passwords
+awesome-imap-mcp --imap-revoke-password <id>
+```
+
+The password is shown once; only a salted hash is stored, in `imap-app-passwords.json` beside `accounts.json`, and any password can be revoked (changes take effect on a running server without a restart). A password scoped with `--imap-account` is bound to that account's id and creation time: renaming the account keeps it working, it stops working when that account is disabled or deleted, and it does not pass to an account created later, even one with the same name. Then add an account in your mail app with:
+
+| Setting | Value |
+|---------|-------|
+| Server | `mail.example.com` (or `localhost` for the default loopback bind) |
+| Port | `993` |
+| Security | SSL/TLS |
+| Username | `mail` (all accounts) or `mail+<account>` (one account) |
+| Password | the generated app password |
+
+By default the listener binds to loopback only. A non-loopback `bind_address` is refused unless `cert_path` and `key_path` point at a certificate; without them, loopback uses a self-signed certificate meant for local testing, so your mail app will ask you to trust it. That certificate is saved as `imap-selfsigned-cert.pem` / `imap-selfsigned-key.pem` beside `accounts.json` and reused until it nears expiry, so you only trust it once. Like the dashboard, `bind_address: "*"` binds IPv4 only. After 5 failed logins in 10 minutes a client is locked out for 15 minutes; clients on the same machine (loopback) are exempt from the lockout and from the per-address connection limit. See [SECURITY.md](SECURITY.md) for the threat model.
+
+On macOS and Linux, ports below 1024 (including the default `993`) need elevated privileges to bind, even on loopback. If the log says the port cannot be bound because permission was denied, set `imap_server.port` to a port above 1024, for example `1993`, and use that port in your mail app.
 
 ---
 

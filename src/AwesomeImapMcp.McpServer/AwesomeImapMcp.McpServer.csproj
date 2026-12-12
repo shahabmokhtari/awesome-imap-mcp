@@ -27,6 +27,7 @@
     <ProjectReference Include="..\AwesomeImapMcp.Core\AwesomeImapMcp.Core.csproj" />
     <ProjectReference Include="..\AwesomeImapMcp.Dashboard\AwesomeImapMcp.Dashboard.csproj" />
     <ProjectReference Include="..\AwesomeImapMcp.ImapClient\AwesomeImapMcp.ImapClient.csproj" />
+    <ProjectReference Include="..\AwesomeImapMcp.ImapServer\AwesomeImapMcp.ImapServer.csproj" />
     <ProjectReference Include="..\AwesomeImapMcp.Queue\AwesomeImapMcp.Queue.csproj" />
     <ProjectReference Include="..\AwesomeImapMcp.Llm\AwesomeImapMcp.Llm.csproj" />
     <ProjectReference Include="..\AwesomeImapMcp.RestBackend\AwesomeImapMcp.RestBackend.csproj" />

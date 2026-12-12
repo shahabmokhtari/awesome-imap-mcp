@@ -74,5 +74,23 @@
     "otlp_endpoint": null,
     "otlp_protocol": "grpc",
     "export_interval_seconds": 15
+  },
+  "imap_server": {
+    "enabled": false,
+    "port": 993,
+    "bind_address": "localhost",
+    "cert_path": null,
+    "key_path": null,
+    "username": "mail",
+    "unified_login": true,
+    "raw_cache_max_mb": 1024,
+    "upstream_connections_max": 2,
+    "hot_poll_interval": 60,
+    "max_sessions": 32,
+    "virtual_folders": {
+      "labels": true,
+      "builtin_views": true,
+      "saved_searches": []
+    }
   }
 }

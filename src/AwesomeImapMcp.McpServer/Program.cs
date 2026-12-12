@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
@@ -13,6 +14,9 @@ using AwesomeImapMcp.Core.Providers;
 using AwesomeImapMcp.Core.Repositories;
 using AwesomeImapMcp.ImapClient;
 using AwesomeImapMcp.ImapClient.Repositories;
+using AwesomeImapMcp.ImapServer.Auth;
+using AwesomeImapMcp.ImapServer.Hosting;
+using AwesomeImapMcp.ImapServer.Mailboxes;
 using AwesomeImapMcp.Dashboard;
 using AwesomeImapMcp.Llm;
 using AwesomeImapMcp.Llm.Acp;
@@ -159,6 +163,33 @@ var encryptor = passphrase != null ? new CredentialEncryptor(passphrase) : Crede
         Console.Error.WriteLine($"  Imported {imported} config account(s) into accounts.json.");
 }
 
+// --- One-shot IMAP app-password flags: run and exit before any host or sync service starts ---
+// (stdout can be an MCP stdio channel in normal runs; these flags are only ever used interactively.)
+{
+    int? cliExit = null;
+    if (args.Any(a => a.StartsWith("--imap-", StringComparison.Ordinal)))
+    {
+        var cliAccounts = new AccountRepository(accountsStore);
+        var imapNamespace = new MailboxNamespace(cliAccounts, new FolderRepository(database));
+        // Disposed before exiting so a queued error (e.g. an unreadable password file) reaches stderr.
+        using var cliLogs = LoggerFactory.Create(b => b
+            .AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace)
+            .SetMinimumLevel(LogLevel.Warning));
+        cliExit = AppPasswordCli.TryRun(args,
+            new AppPasswordStore(AppPasswordStore.PathBesideAccounts(accountsPath), TimeProvider.System,
+                cliLogs.CreateLogger<AppPasswordStore>()),
+            name => imapNamespace.ResolveAccountId(name) is { } id && cliAccounts.GetById(id) is { } acct
+                ? new ScopedAccount(id, acct.CreatedAt)
+                : null,
+            scope => cliAccounts.GetById(scope.Id) is { } acct && acct.CreatedAt == scope.CreatedAt
+                ? imapNamespace.TopLevelName(acct.Id) ?? $"{acct.Name} (not exposed: disabled or no IMAP host)"
+                : null,
+            Console.Out);
+    }
+    if (cliExit is { } exitCode)
+        Environment.Exit(exitCode);
+}
+
 builder.Services.AddSingleton(config);
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton(accountsStore);
@@ -303,6 +334,18 @@ if (transport is "stdio" or "both")
 builder.Services.AddSingleton<AwesomeImapMcp.McpServer.HttpMcpTransportHost>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AwesomeImapMcp.McpServer.HttpMcpTransportHost>());
 
+// IMAP server front-end (implicit TLS). Registered always; the host does nothing unless
+// imap_server.enabled is true, and listens only while this instance is the leader.
+builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.AddSingleton(sp => new AppPasswordStore(AppPasswordStore.PathBesideAccounts(accountsPath),
+    sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<AppPasswordStore>>()));
+builder.Services.AddSingleton<LoginThrottle>();
+builder.Services.AddSingleton<MailboxNamespace>();
+builder.Services.AddSingleton(sp => new CertificateProvider(config.ImapServer, sp.GetRequiredService<ILogger<CertificateProvider>>(),
+    Path.GetDirectoryName(Path.GetFullPath(accountsPath))));
+builder.Services.AddSingleton<ImapServerHost>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ImapServerHost>());
+
 var host = builder.Build();
 
 // Wire dashboard active status to coordinator
@@ -428,6 +471,8 @@ static void PrintStartupBanner(AppConfig config, string configPath,
         w.WriteLine($"    HTTP+SSE:  http://localhost:{config.Server.HttpPort}/sse");
     if (transport is "stdio")
         w.WriteLine("    HTTP+SSE:  disabled");
+    if (ImapServerHost.StartupSummary(config.ImapServer) is { } imapLine)
+        w.WriteLine($"  {imapLine}");
     w.WriteLine();
 
     // Dashboard info
